@@ -438,6 +438,7 @@ def main():
         if j['state'] == 'running':
             j.update(state='interrupted', end=time.time(), text='The service or the NAS was restarted', left=0)
         JOBS[j['id']] = j
+    store()                                                         # so a continued wipe or copy finds where it stopped
     if os.path.exists(SOCK):
         os.unlink(SOCK)
     old = os.umask(0o177)
