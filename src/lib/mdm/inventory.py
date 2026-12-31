@@ -42,7 +42,12 @@ def mounts():
     for l in rd('/proc/mounts').splitlines():
         f = l.split()
         if len(f) > 3:
-            r.setdefault(os.path.realpath(f[0]), []).append((f[1].replace('\\040', ' '), f[2], f[3].split(',')[0]))
+            m = (f[1].replace('\\040', ' '), f[2], f[3].split(',')[0])
+            r.setdefault(os.path.realpath(f[0]), []).append(m)
+            if f[0].startswith('/dev/mapper/') and os.path.exists(f[0]):      # often a node of its own, not a link to dm-N
+                t = '/dev/dm-%d' % os.minor(os.stat(f[0]).st_rdev)
+                if t != os.path.realpath(f[0]):
+                    r.setdefault(t, []).append(m)
     return r
 
 
@@ -130,6 +135,7 @@ def disks(md):
         x['busy'] += [h for h in os.listdir(s + 'holders')]
         x['role'] = 'In use' if x['busy'] else 'Zero-filled' if x['mark'] else 'Blank' if not ps else 'Not in use'
         r.append(x)
+    r.sort(key=lambda x: [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', x['bay'])])
     return r
 
 
@@ -213,6 +219,15 @@ def flash(text):
     return {k.strip().replace(' ', '_'): int(v) for k, v in re.findall(r'([a-z][a-z ]*?)\s*\((\d+)\)', text)}
 
 
+def parse_cache(name, table, status):
+    m = re.search(r'ssd dev \(([^)]+)\), disk dev \(([^)]+)\) cache mode\((\w+)\)', table)
+    if not m or m.group(1) == 'none':                  # DSM's pass-through layer, no cache
+        return None
+    c = dict(name=name, ssd=m.group(1), disk=m.group(2), mode=m.group(3), stats=flash(status))
+    c.update({k: v for k, v in flash(table).items() if k in ('total_blocks', 'cached_blocks', 'cache_percent', 'dirty_blocks')})
+    return c
+
+
 def caches():
     def read():
         r = []
@@ -221,11 +236,9 @@ def caches():
             if not n or n == 'No':
                 continue
             t, s = out('dmsetup', 'table', n), out('dmsetup', 'status', n)
-            m = re.search(r'ssd dev \(([^)]+)\), disk dev \(([^)]+)\) cache mode\((\w+)\)', t)
-            if not m or m.group(1) == 'none':          # DSM's pass-through layer, no cache
+            c = parse_cache(n, t, s)
+            if not c:
                 continue
-            c = dict(name=n, ssd=m.group(1), disk=m.group(2), mode=m.group(3), stats=flash(s))
-            c.update({k: v for k, v in flash(t).items() if k in ('total_blocks', 'cached_blocks', 'cache_percent')})
             base = '/proc/sys/dev/'
             for d in glob.glob(base + 'flashcache*/*+*') + glob.glob(base + 'flashcache_*+*'):
                 if os.path.basename(c['disk']) in d:
@@ -243,7 +256,8 @@ def volumes(lv, cs):
         c = next((c for c in cs if os.path.realpath(c['disk']) == os.path.realpath(dev)), None)
         top = '/dev/mapper/' + c['name'] if c else dev
         # DSM puts a pass-through device on top of the volume even without a cache
-        real, tops = os.path.basename(os.path.realpath(dev)), [os.path.realpath(top)]
+        real = 'dm-%d' % os.minor(os.stat(dev).st_rdev) if os.path.exists(dev) else os.path.basename(os.path.realpath(dev))
+        tops = [os.path.realpath(top), '/dev/' + real]
         for h in (os.listdir('/sys/block/%s/holders' % real) if os.path.isdir('/sys/block/%s/holders' % real) else []):
             tops.append('/dev/' + h)
         m = next((mt[t] for t in tops if t in mt), None)
@@ -266,7 +280,7 @@ def system():
     mem = {k: int(v) * 1024 for k, v in re.findall(r'(\w+):\s+(\d+) kB', rd('/proc/meminfo'))}
     ver = dict(re.findall(r'(\w+)="([^"]*)"', rd('/etc.defaults/VERSION')))
     return dict(dsm='DSM %s-%s%s' % (ver.get('productversion', '?'), ver.get('buildnumber', '?'), ' Update ' + ver['smallfixnumber'] if ver.get('smallfixnumber', '0') != '0' else ''),
-                model=rd('/proc/sys/kernel/syno_hw_version').rstrip('+') or 'NAS', kernel=os.uname().release, uptime=int(u), mem=mem.get('MemTotal', 0), mem_free=mem.get('MemAvailable', 0),
+                model=rd('/proc/sys/kernel/syno_hw_version') or 'NAS', kernel=os.uname().release, uptime=int(u), mem=mem.get('MemTotal', 0), mem_free=mem.get('MemAvailable', 0),
                 cpus=os.cpu_count(), load=rd('/proc/loadavg').split()[0], boot=rd('/proc/sys/kernel/random/boot_id'), sync_max=rdi('/proc/sys/dev/raid/speed_limit_max'), sync_min=rdi('/proc/sys/dev/raid/speed_limit_min'))
 
 
@@ -279,6 +293,11 @@ def everything():
         a['vg'] = p['vg_name'] if p else ''
         a['pv_empty'] = bool(p) and int(p['pv_pe_alloc_count'] or 0) == 0
     return dict(t=time.time(), lab=lab(), system=system(), disks=ds, arrays=md, lvm=lv, volumes=volumes(lv, cs), caches=cs, notes=load('notes.json', {}))
+
+
+def sat(d):
+    """smartctl takes DSM's sataN names for SCSI unless told otherwise."""
+    return ['-d', 'sat'] if re.match(r'sata|sd', d['name']) else []
 
 
 def find(items, name, what):

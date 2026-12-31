@@ -1,0 +1,8 @@
+0 39000735744 flashcache-syno conf:
+	ssd dev (/dev/shared_cache_vg1/alloc_cache_1), disk dev (/dev/vg1/volume_1) cache mode(WRITE_BACK)
+	capacity(953088M), associativity(512), data block size(64K) metadata block size(4096b)
+	skip sequential thresh(1024K)
+	total blocks(15249408), cached blocks(15219941), cache percent(99)
+	dirty blocks(7834), dirty percent(0)
+	nr_queued(0) save meta only(0)
+	split-io(128) support pin file(1) version(12)

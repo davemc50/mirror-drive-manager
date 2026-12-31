@@ -35,7 +35,7 @@ const P = {
   chev: 'M2 5l6 6 6-6', power: 'M8 1v7M4 3.5a6 6 0 108 0', swap: 'M2 5h10l-3-3M14 11H4l3 3', cut: 'M3 13L12 2M4 2l9 11M3 13a2 2 0 100-.1M13 13a2 2 0 100-.1', merge: 'M2 2v4l6 4v4M14 2v4l-6 4', shield: 'M8 1l6 2v5c0 4-3 6-6 7-3-1-6-3-6-7V3z', trash: 'M2 4h12M6 4V2h4v2M4 4l1 10h6l1-10', copy: 'M5 5h9v9H5zM2 11V2h9', ssd: 'M2 3h12v10H2zM5 6h2v4H5zM9 6h2v4H9z', wand: 'M2 14L11 5M9 3l1-2 1 2 2 1-2 1-1 2-1-2-2-1z'
 };
 const icon = n => h('svg', { viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', 'stroke-width': 1.4, 'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'aria-hidden': 'true' }, h('path', { d: P[n] || P.wizard }));
-const badge = l => h('i', { cls: { normal: '', ok: '', warning: 'warn', critical: 'bad' }[l] ?? l });
+const badge = l => { const c = { normal: '', ok: '', warning: 'warn', critical: 'bad' }[l] ?? l; return h('i', { cls: c, title: { '': 'Healthy', warn: 'Needs a look', bad: 'Critical' }[c] || 'Not in use' }, { '': '✓', off: '–' }[c] ?? '!'); };
 function driveIcon(d) {
   const ssd = d.kind !== 'HDD';
   return h('span', { cls: 'ic' }, h('svg', { viewBox: '0 0 34 34', 'aria-hidden': 'true' }, h('rect', { x: 5, y: 2, width: 24, height: 30, rx: 2, fill: '#7d8790' }), ssd ? [0, 1, 2, 3].map(i => h('rect', { x: 9 + (i % 2) * 9, y: 7 + (i >> 1) * 9, width: 7, height: 7, fill: '#fff' })) : [h('circle', { cx: 17, cy: 14, r: 8, fill: '#fff' }), h('circle', { cx: 17, cy: 14, r: 2.6, fill: '#7d8790' })], h('rect', { x: 9, y: 26, width: 12, height: 2.5, fill: '#fff' })), badge(d.health));
@@ -128,7 +128,7 @@ const act = guard(async (name, params) => {
   for (const p of o.params) if (v[p.name] == null) v[p.name] = p.type === 'multi' ? [] : p.default != null ? p.default : p.choices && p.choices.length ? p.choices[0][0] : p.type === 'bool' ? false : '';
   let plan = null, timer = 0, seq = 0;
   const area = h('div', {}), go = btn('Go', null, o.danger ? 'red' : 'go', { disabled: true }), left = h('span', { cls: 'grow' });
-  let typed = '', ticked = false;
+  let typed = '', ticked = false; const ask = h('div', { cls: 'ask' });
   const field = p => {
     const set = x => { v[p.name] = x; clearTimeout(timer); timer = setTimeout(refresh, p.type === 'text' || p.type === 'number' ? 500 : 30); };
     const id = 'f_' + p.name, L = h('label', { for: id }, p.label, p.tip ? q(p.tip) : null);
@@ -142,21 +142,21 @@ const act = guard(async (name, params) => {
     const n = ++seq; go.disabled = true;
     let p; try { p = await api('plan', { op: name, params: v }); } catch (e) { p = null; area.replaceChildren(note('bad', e.message)); }
     if (n !== seq || !p) return;
-    plan = p; typed = ''; ticked = false; area.replaceChildren();
+    plan = p; typed = ''; ticked = false; area.replaceChildren(); ask.replaceChildren();
     p.blocked.forEach(b => area.append(note('bad', h('b', {}, "This can't be done now. "), b + '.')));
     if (!p.blocked.length) p.warnings.forEach(w => area.append(note('warn', w)));
     if (p.facts.length) area.append(h('ul', { style: { margin: '2px 0 8px', paddingLeft: '18px' } }, p.facts.map(f => h('li', {}, f))));
     if (p.steps.length && !p.blocked.length) area.append(h('h2', {}, 'What will happen', q(TIP.fp)), h('ol', { cls: 'steps' }, p.steps.map(s => h('li', {}, s.desc || 'Step', h('code', {}, s.show)))));
     if (!p.blocked.length) {
       if (p.undo) area.append(h('p', { cls: 'soft', style: { margin: '6px 0' } }, 'To undo: ' + p.undo));
-      if (p.confirm === 'type') area.append(note(o.danger ? 'bad' : 'warn', h('label', {}, 'To go ahead, type ', h('b', { cls: 'mono' }, p.word), ' ', h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Confirmation word', style: { width: '260px', marginLeft: '6px' }, oninput: e => { typed = e.target.value.trim(); arm(); } }))));
-      if (p.confirm === 'yes') area.append(h('label', { style: { display: 'flex', gap: '6px', margin: '8px 0' } }, h('input', { type: 'checkbox', onchange: e => { ticked = e.target.checked; arm(); } }), 'I have read this and want to go ahead'));
+      if (p.confirm === 'type') ask.append(note(o.danger ? 'bad' : 'warn', h('label', {}, 'To go ahead, type ', h('b', { cls: 'mono' }, p.word), ' ', h('input', { type: 'text', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Confirmation word', style: { width: '260px', marginLeft: '6px' }, oninput: e => { typed = e.target.value.trim(); arm(); } }))));
+      if (p.confirm === 'yes') ask.append(h('label', { style: { display: 'flex', gap: '6px' } }, h('input', { type: 'checkbox', onchange: e => { ticked = e.target.checked; arm(); } }), 'I have read this and want to go ahead'));
     }
-    left.replaceChildren(...(p.blocked.length ? [] : ['Takes about ', h('b', {}, p.time), ' ', q((p.basis ? 'Based on: ' + p.basis + '. ' : '') + TIP.est)]));
+    left.replaceChildren(...(p.blocked.length ? [] : ['Takes ', h('b', {}, p.time), ' ', q((p.basis ? 'Based on: ' + p.basis + '. ' : '') + TIP.est)]));
     arm();
   }
   const d = dialog(o.label, [h('p', { cls: 'soft', style: { marginTop: 0 } }, o.tip), o.params.length ? h('div', { cls: 'f' }, o.params.map(field)) : null, area], [left, btn('Cancel', () => d.close()), go]);
-  go.textContent = o.danger ? o.label : 'Start';
+  d.foot.before(ask); go.textContent = o.danger ? o.label : 'Start';
   go.addEventListener('click', async () => {
     go.disabled = true;
     try { const j = await api('run', { op: name, params: v, fingerprint: plan.fingerprint, confirm: plan.confirm === 'type' ? typed : true }); d.close(); S.seen[j.id] = 'running'; follow(j.id); poll(); }
@@ -235,7 +235,7 @@ function map() {
     pos[a.name] = y;
     g.push(h('rect', { cls: 'hit', x: xa, y, width: aw, height: ah, rx: 4, fill: '#fff', stroke: c, 'stroke-width': 1.5, onclick: () => go('storage'), 'data-tip': `${a.name}: ${a.level_text} on ${a.disks} drives, ${size(a.bytes)}. ${a.can_lose ? a.can_lose + ' more may fail without loss.' : 'No protection right now.'}` }), h('rect', { x: xa, y, width: 5, height: ah, rx: 2, fill: c }),
       h('text', { x: xa + 14, y: y + Math.min(17, ah / 2 + 4), style: 'font-weight:bold;pointer-events:none' }, `${a.name}  ${a.level_text}`));
-    if (ah > 34) g.push(h('text', { cls: 's', x: xa + 14, y: y + 32, style: 'pointer-events:none' + (a.can_lose ? '' : ';fill:#e64040') }, a.progress ? `${a.progress.action} ${a.progress.pct}%` : `${size(a.bytes)}, ${a.can_lose} may fail`));
+    if (ah > 34) g.push(h('text', { cls: 's', x: xa + 14, y: y + 32, style: 'pointer-events:none' + (a.can_lose ? '' : ';fill:#e64040') }, a.progress ? `${a.progress.action} ${a.progress.pct}%` : `${size(a.bytes)}, ${a.can_lose ? 'any ' + a.can_lose + ' may fail' : 'no protection'}`));
   });
   if (!ar.length) g.push(h('text', { cls: 's', x: xa, y: top + 20 }, 'No data arrays'));
   let y = top; const vs = st.volumes.filter(v => !v.reserved);
@@ -311,7 +311,7 @@ const smart = guard(async d => {
   const g = dialog('Health of ' + d.bay, 'Asking the drive…', [btn('Quick self-test', () => act('disk.smart_short', { disk: d.serial })), btn('Full self-test', () => act('disk.smart_long', { disk: d.serial })), h('span', { cls: 'grow' }), btn('Close', () => g.close())], true);
   let r; try { r = await api('smart', { disk: d.serial }); } catch (e) { g.body.replaceChildren(note('bad', e.message)); return; }
   const good = /PASSED|OK/.test(r.health), attn = r.attrs.filter(a => a.level !== 'ok');
-  g.body.replaceChildren(note(!good ? 'bad' : attn.some(a => a.level === 'bad') ? 'bad' : attn.length ? 'warn' : 'ok', h('b', {}, good ? 'The drive says it is fine. ' : 'The drive says: ' + r.health + '. '), attn.length ? 'Look at: ' + attn.map(a => a.name).join(', ') + '. ' : 'No worrying values. ', r.errors ? r.errors + ' errors in its own log. ' : '', r.testing != null ? `Self-test running, ${r.testing}% left.` : ''),
+  g.body.replaceChildren(note(!good ? (r.health === 'unknown' ? 'warn' : 'bad') : attn.some(a => a.level === 'bad') ? 'bad' : attn.length ? 'warn' : 'ok', h('b', {}, good ? 'The drive says it is fine. ' : r.health === 'unknown' ? 'The drive gives no overall verdict. ' : 'The drive says: ' + r.health + '. '), attn.length ? 'Look at: ' + attn.map(a => a.name).join(', ') + '. ' : 'No worrying values. ', r.errors ? r.errors + ' errors in its own log. ' : '', r.testing != null ? `Self-test running, ${r.testing}% left.` : ''),
     r.attrs.length ? table(['>ID', 'What', '>Now', '>Worst', '>Limit', 'Raw value'], r.attrs.map(a => [a.id, h('span', { cls: a.level === 'ok' ? '' : a.level }, a.name + ' ', q(a.tip)), a.value, a.worst, a.limit, h('span', { cls: a.level === 'ok' ? '' : a.level }, a.raw)])) : kv(Object.fromEntries(r.info)),
     h('h2', {}, 'Self-tests'), r.tests.length ? table(['Test', 'Result', '>At hour'], r.tests.slice(0, 8).map(t => [t.kind, h('span', { cls: /without error/.test(t.result) ? 'ok' : /progress|Abort|Interrupt/.test(t.result) ? '' : 'bad' }, t.result), t.hours])) : h('p', { cls: 'soft' }, 'None yet.'), h('details', {}, h('summary', {}, 'Full smartctl output'), h('pre', { cls: 'mono' }, r.raw)));
 });
@@ -322,7 +322,7 @@ V.drives = () => [banner(), h('div', { cls: 'bar' }, btn('Look for drives', () =
       h('div', { cls: 'm' }, size(d.bytes), d.temp ? h('span', { cls: d.temp > 50 ? 'bad' : 'soft' }, `  ${d.temp} °C`) : null, h('div', {}, d.busy.length ? d.busy.map(b => chip(b, /^md/.test(b) ? color(b) : null)) : chip(d.role))), btn('Health', e => { e.stopPropagation(); smart(d); }, 's', { disabled: d.lab }), dots('disk', d.serial, d.bay), chev(id)),
     S.open.has(id) ? h('div', { cls: 'pane' }, d.health_why ? note('warn', d.health_why + '.') : null, d.mark ? note('ok', d.mark) : null, h('div', { cls: 'cols' }, h('div', { style: { flex: '2 1 420px' } }, partTable(d)), h('div', {}, kv({ Device: h('code', {}, '/dev/' + d.name), Serial: d.serial, Firmware: d.firmware, 'Partition table': d.table, 'Command queue': d.queue_depth || '', TRIM: d.trim ? 'yes' : 'no' }), h('div', { style: { marginTop: '6px' } }, btn(ns.length ? 'Notes (' + ns.length + ')' : 'Add a note', () => askNote(d.serial), 's'))))) : null];
   }))];
-const partTable = d => d.parts.length ? table(['Partition', '>Size', '>Start', '>End', 'Used for'], d.parts.map(p => [h('code', {}, p.dev), size(p.sectors * 512), p.start.toLocaleString('en'), p.end.toLocaleString('en'), p.md ? chip(p.md + ' ' + (p.use || ''), color(p.md)) : p.use || (p.name ? `"${p.name}"` : 'free')])) : h('p', { cls: 'soft' }, 'No partitions.');
+const partTable = d => d.parts.length ? table(['Partition', '>Size', '>Start', '>End', 'Used for'], d.parts.map(p => [h('code', {}, p.dev), size(p.sectors * 512), p.start.toLocaleString('en'), p.end.toLocaleString('en'), p.md ? chip(p.md + ' ' + (p.use || ''), color(p.md)) : p.use.includes('container') ? h('span', { cls: 'soft', 'data-tip': 'The old MBR table allows only four partitions. An extended partition is a box for more of them.' }, 'extended') : p.use || (p.name ? `"${p.name}"` : 'free')])) : h('p', { cls: 'soft' }, 'No partitions.');
 V.layout = () => {
   const l = S.st.lvm;
   return [banner(), h('h2', {}, 'Partitions', q(TIP.part), h('span', { cls: 'soft' }, 'in sectors of 512 bytes'), q(TIP.sector)), h('div', { cls: 'cols' }, S.st.disks.map(d => h('div', { style: { flex: '1 1 440px' } }, h('div', {}, h('b', {}, d.bay), h('span', { cls: 'soft' }, ` ${d.serial}, ${size(d.bytes)}, ${d.table === 'none' ? 'no table' : d.table}`)), partTable(d)))),
@@ -332,7 +332,7 @@ V.layout = () => {
 V.cache = () => {
   const cs = S.st.caches;
   return [banner(), h('div', { cls: 'bar' }, btn('Use free SSD space as a folder', () => act('ssd.space', {})), btn('Remove an SSD folder', () => act('ssd.space_remove', {})), btn('Split the SSDs: step by step', () => { S.wiz = { name: 'ssd' }; go('wizards'); })),
-    cs.length ? cs.map(c => { const s = c.stats, r = s.reads ? 100 * (s.read_hits || 0) / s.reads : 0, w = s.writes ? 100 * (s.write_hits || 0) / s.writes : 0, dirty = c.total_blocks ? 100 * (s.dirty_blocks || 0) / c.total_blocks : 0;
+    cs.length ? cs.map(c => { const s = c.stats, r = s.reads ? 100 * (s.read_hits || 0) / s.reads : 0, w = s.writes ? 100 * (s.write_hits || 0) / s.writes : 0, dirty = c.total_blocks ? 100 * (c.dirty_blocks || 0) / c.total_blocks : 0;
       return h('div', { cls: 'box' }, h('div', { cls: 'row' }, cube('ok'), h('div', { cls: 't' }, h('b', {}, c.name), h('div', { cls: 'soft' }, `${c.ssd} in front of ${c.disk}`)), h('div', { cls: 'm' }, c.mode.replace(/_/g, ' ').toLowerCase()), dots('cache', c.name)), h('div', { cls: 'pane' }, h('div', { cls: 'cols' }, h('div', {}, h('h2', {}, 'Answered by the SSDs', q('Share of requests that did not need the hard disks, since the cache was started. A cache needs days to warm up.')), bars([['R', r, r.toFixed(1) + '% reads'], ['W', w, w.toFixed(1) + '% writes', '#14a39a']], 100), h('p', { cls: 'soft' }, `Filled ${c.cache_percent || 0}%. Not yet on the hard disks: ${dirty.toFixed(1)}%.`)), c.tunables ? h('div', {}, h('h2', {}, 'Settings'), kv(c.tunables)) : null))); })
       : h('div', { cls: 'box' }, h('div', { cls: 'in' }, h('b', {}, 'No SSD cache. '), 'Storage Manager creates one from two SSDs. A read-write cache should have two SSDs in a mirror and a UPS: it holds data that is not on the hard disks yet.'))];
 };

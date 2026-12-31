@@ -1,0 +1,7 @@
+0 39000735744 flashcache-syno stats: 
+	reads(44928950), writes(12087204)
+	read hits(40880704), read hit percent(90)
+	write hits(4938088) write hit percent(40)
+	dirty write hits(3594272) dirty write hit percent(29)
+	replacement(99482), write replacement(72449)
+	uncached reads(3737283), uncached writes(6928784), uncached IO requeue(651)

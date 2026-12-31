@@ -160,7 +160,7 @@ def smart_ok(d, p):
 def _(e, q, p):
     d = disk(e, q)
     smart_ok(d, p)
-    p.cmd('smartctl', '-t', 'short', '/dev/' + d['name'], desc='Start the self-test inside the drive', ok=(0, 4))
+    p.cmd('smartctl', *inv.sat(d), '-t', 'short', '/dev/' + d['name'], desc='Start the self-test inside the drive', ok=(0, 4))
     p.secs, p.basis = 120, 'the drive decides; usually 2 minutes'
     p.after = 'The result appears under SMART details when the drive has finished.'
 
@@ -169,7 +169,7 @@ def _(e, q, p):
 def _(e, q, p):
     d = disk(e, q)
     smart_ok(d, p)
-    p.cmd('smartctl', '-t', 'long', '/dev/' + d['name'], desc='Start the full self-test inside the drive', ok=(0, 4))
+    p.cmd('smartctl', *inv.sat(d), '-t', 'long', '/dev/' + d['name'], desc='Start the full self-test inside the drive', ok=(0, 4))
     p.takes('smart_long', d['bytes'])
 
 
@@ -177,7 +177,7 @@ def _(e, q, p):
 def _(e, q, p):
     d = disk(e, q)
     smart_ok(d, p)
-    p.cmd('smartctl', '-X', '/dev/' + d['name'], desc='Stop the test', ok=(0, 4))
+    p.cmd('smartctl', *inv.sat(d), '-X', '/dev/' + d['name'], desc='Stop the test', ok=(0, 4))
 
 
 # ================================================================ drives: pull, power, rescan

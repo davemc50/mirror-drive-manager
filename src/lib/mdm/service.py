@@ -253,9 +253,9 @@ def smart(e, name):
     d = inv.find(e['disks'], name, 'Drive')
     if d['lab']:
         raise Fail('Virtual drives have no SMART')
-    t = out('smartctl', '-x', '/dev/' + d['name'], timeout=60)
-    if 'Unable to detect device type' in t or 'Unknown USB' in t:
-        t = out('smartctl', '-x', '-d', 'sat', '/dev/' + d['name'], timeout=60)
+    t = out('smartctl', *(inv.sat(d) + ['-x', '/dev/' + d['name']]), timeout=60)
+    if not re.search(r'SMART (overall-health|Health Status)', t):               # SAS behind an sd name, for instance
+        t = out('smartctl', '-x', '/dev/' + d['name'], timeout=60) or t
     return dict(parse_smart(t), disk=d['name'], serial=d['serial'], model=d['model'], bay=d['bay'], raw=t[:60000])
 
 
