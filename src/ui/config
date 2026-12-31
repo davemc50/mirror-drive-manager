@@ -11,6 +11,6 @@
       "appWindow": "MirrorDriveManager.MainWindow",
       "depend": ["MirrorDriveManager.MainWindow"]
     },
-    "MirrorDriveManager.MainWindow": { "type": "lib", "depend": [] }
+    "MirrorDriveManager.MainWindow": { "type": "lib", "title": "Mirror Drive Manager", "icon": "images/icon_{0}.png", "depend": [] }
   }
 }

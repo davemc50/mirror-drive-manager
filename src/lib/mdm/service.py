@@ -12,11 +12,12 @@ class Stop(Exception):
 
 
 class Job:
-    KEYS = ('id', 'op', 'title', 'params', 'user', 'state', 'step', 'steps', 'pct', 'text', 'left', 'result', 'warnings', 'error', 'start', 'end', 'estimate', 'mark', 'after', 'target')
+    KEYS = ('id', 'op', 'title', 'params', 'user', 'state', 'step', 'steps', 'pct', 'text', 'left', 'result', 'warnings', 'error', 'start', 'end', 'estimate', 'mark', 'after', 'target', 'when')
 
     def __init__(self, plan, user):
         self.id, self.op, self.title, self.params, self.user = uuid.uuid4().hex[:8], plan.op, plan.title, plan.params, user
         self.state, self.step, self.steps, self.pct, self.text, self.left = 'running', 0, [dict(show=s['show'], desc=s['desc'], state='waiting') for s in plan.steps], 0, 'Starting', plan.secs
+        self.when = now()
         self.result, self.warnings, self.error, self.start, self.end, self.estimate, self.mark, self.after = {}, [], '', time.time(), 0, plan.secs, 0, plan.after
         self.target = plan.params.get('disk') or plan.params.get('array') or plan.params.get('volume') or ''
         self.vars, self.plan, self._stop, self._saved, self._tick, self._speed = {}, plan, False, 0, None, None
@@ -335,7 +336,7 @@ def handle(q, user):
         r = tail('commands.jsonl', int(q.get('n', 300)), (lambda x: s in (x['cmd'] + x['out'] + x.get('job', '')).lower()) if s else None)
         return dict(changes=r[::-1], reads=[dict(v) for v in list(reads.values())[::-1] if s in v['cmd'].lower()] if q.get('reads') else [])
     if c == 'drives':
-        return dict(drives=sorted(load('drives.json', {}).values(), key=lambda r: (not r.get('here'), r.get('last', '')), reverse=False), notes=load('notes.json', {}))
+        return dict(drives=sorted([r for r in load('drives.json', {}).values() if r['serial'].startswith('LAB-') == lab()], key=lambda r: (not r.get('here'), r.get('last', '')), reverse=False), notes=load('notes.json', {}))
     if c == 'note':
         s, text = str(q['serial']), str(q.get('text', '')).strip()[:1000]
         with LOCK:
