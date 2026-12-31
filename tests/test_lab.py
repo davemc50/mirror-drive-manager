@@ -128,6 +128,7 @@ def t_crash():
     j = ask('job', id=j['id'])
     ok(j['state'] in ('interrupted', 'done'), 'after a crash the job says: ' + j['state'])
     do('disk.zerofill', disk='LAB-A', resume=j['mark'] or 0)
+    ok(plan('disk.zerofill', disk='LAB-B', resume=4194304)['blocked'] and plan('disk.zerofill', disk='LAB-A', resume=8388608)['blocked'], 'a made-up place to continue from is refused, so the marker can not lie')
     j = do('disk.zerofill', disk='LAB-B', wait=False)
     r = ask('run', op='disk.zerofill', params=dict(disk='LAB-B'), fingerprint=plan('disk.zerofill', disk='LAB-B')['fingerprint'], confirm='WIPE AB-B')
     ok('ERR' in r, 'a second job on the same drive is refused: ' + r.get('ERR', '')[:80])

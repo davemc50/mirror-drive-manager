@@ -74,6 +74,9 @@ def make(name, params, e=None):
     return p, fingerprint(e)
 
 
+EXPERIMENTAL = 'Experimental: tested on virtual drives only so far, not yet on real SSDs. Reports are welcome.'
+
+
 # ---------------------------------------------------------------- helpers
 def disk(e, q, k='disk'):
     if not q.get(k):
@@ -242,6 +245,21 @@ def _(e, q, p):
     p.after = 'You can now pull the drive in %s (serial %s).' % (d['bay'], d['serial'])
 
 
+@op('disk.release', 'Pull and power', 'disk', "Takes the drive out of every array, DSM's own included, but leaves it running in its bay. The first step before wiping or reusing a drive that is in the NAS.", 'Take out of all arrays')
+def _(e, q, p):
+    d = disk(e, q)
+    others_hold(d, p)
+    r = take_out(e, d, p, False)
+    if not r:
+        p.block('The drive is in no array')
+    p.locks |= {'arrays', 'disk:' + d['serial']}
+    p.secs = 5
+    p.ask('type' if any(a['can_lose'] == 1 and a['role'] != 'system' for a, _, _ in r) else 'yes', 'REMOVE')
+    if any(a['role'] == 'system' for a, _, _ in r):
+        p.warn('DSM will report that its system partition is missing on this drive. It keeps a copy on every other drive.')
+    p.undo = 'Use "Rejoin or add a drive" on each array.'
+
+
 def power_file(d):
     return '/sys/class/scsi_host/%s/syno_power_ctrl' % d['host']
 
@@ -346,6 +364,23 @@ def wipeable(e, d, p):
         p.facts.append('Partitions that will be lost: ' + ', '.join('%s (%s)' % (x['dev'], human(x['sectors'] * 512)) for x in d['parts']))
 
 
+def resume_at(op_name, d, q, p, wiping):
+    """Where to go on from. Only accepted if the last job of this kind on this drive really got that far, or the marker would lie."""
+    try:
+        at = int(q.get('resume') or 0)
+    except ValueError:
+        raise Fail('The position to continue from is not a number')
+    if not at:
+        return 0
+    js = [j for j in load('jobs.json', []) if (j.get('params') or {}).get('disk') == d['serial'] and (j['op'] == op_name or wiping and j['op'].startswith('disk.') and j['op'] in ('disk.zerofill', 'disk.trim', 'disk.secure_erase', 'disk.clone', 'disk.layout'))]
+    j = js[-1] if js else None
+    if not j or j['op'] != op_name or j['state'] in ('running', 'done') or not 0 < at <= (j.get('mark') or 0) or at >= d['bytes'] or at % media.BLOCK:
+        p.block('There is no unfinished job on this drive that can be continued from there. Start from the beginning')
+    if wiping and (d['parts'] or d['mark']):
+        p.block('The drive has been used since the wipe stopped. Start from the beginning')
+    return at
+
+
 def word_for(d):
     return 'WIPE ' + d['serial'][-4:].upper()
 
@@ -359,11 +394,12 @@ VERIFY = dict(name='verify', label='Check afterwards', type='choice', default='s
 def _(e, q, p):
     d = disk(e, q)
     wipeable(e, d, p)
-    start = 0
-    if q.get('resume'):
-        start = int(q['resume'])
+    start = resume_at('disk.zerofill', d, q, p, True)
+    if start:
         p.facts.append('Continues at ' + human(start))
     rnd, ver = bool(q.get('random')), q.get('verify', 'sample')
+    if start and ver == 'none':
+        ver = 'sample'
     p.do(lambda job: media.zerofill(job, d['name'], d['bytes'], d['bytes'] // 512, rnd, ver, start, d['model']), 'dd if=/dev/zero of=/dev/%s bs=4M oflag=direct' % d['name'], 'Overwrite %s with zeros, check, and write the marker' % human(d['bytes']))
     p.takes('zerofill', (d['bytes'] - start) * (1 + rnd + (ver == 'full')), d['model'])
     if d['kind'] != 'HDD':
@@ -380,6 +416,7 @@ def _(e, q, p):
     wipeable(e, d, p)
     p.do(lambda job: media.trim(job, d['name'], d['bytes'], d['bytes'] // 512), 'blkdiscard /dev/' + d['name'], 'Discard every block, check, and write the marker')
     p.takes('trim', d['bytes'])
+    p.warn(EXPERIMENTAL)
     p.ask('type', word_for(d))
     p.undo = 'None. The data is gone for good.'
 
@@ -401,6 +438,7 @@ def _(e, q, p):
     enh = enh and d['kind'] == 'SSD'
     p.do(lambda job: media.secure_erase(job, d['name'], d['bytes'], d['bytes'] // 512, enh, mins), 'hdparm --user-master u --security-set-pass mdm /dev/%s; hdparm --user-master u --security-erase%s mdm /dev/%s' % (d['name'], '-enhanced' if enh else '', d['name']), 'The drive erases itself')
     p.secs, p.basis = (mins * 60 or d['bytes'] / 140e6), 'as stated by the drive' if mins else 'typical speed'
+    p.warn(EXPERIMENTAL)
     p.warn('It can not be stopped once started. If power fails, the drive stays locked with the password "mdm" until the erase is run again.')
     p.ask('type', word_for(d))
     p.undo = 'None. The data is gone for good.'
@@ -419,7 +457,7 @@ def _(e, q, p):
     p.locks.add('disk:' + s['serial'])
     to, live = q.get('to', ''), bool(s['busy'])
     p.facts.append('From: %s, serial %s, %s' % (s['bay'], s['serial'], human(s['bytes'])))
-    start, verify, tries = int(q.get('resume') or 0), q.get('verify', True) in (True, 'true'), int(q.get('retries', 3))
+    start, verify, tries = resume_at('disk.clone', s, q, p, False), q.get('verify', True) in (True, 'true'), min(100, max(0, int(q.get('retries', 3))))
     if start:
         p.facts.append('Continues at ' + human(start))
     if to.startswith('/'):
@@ -433,7 +471,7 @@ def _(e, q, p):
         if not re.match(r'^[\w.-]+$', name):
             raise Fail('The file name may only have letters, digits, dots and dashes')
         t, tofile = os.path.join(f, name), True
-        if os.path.exists(t) and not start:
+        if os.path.lexists(t) and not start:
             p.block('%s exists already' % t)
         q['file'] = name
         p.ask('yes')
@@ -977,7 +1015,7 @@ def _(e, q, p):
     p.locks.add('arrays')
     p.secs = 60
     p.ask('type', 'SHRINK')
-    p.undo = 'Until the tail array is removed: vgcfgrestore -f %s %s' % (bak, v['vg'])
+    p.undo = 'Until the tail array is removed: lvm lvextend -l +100%%FREE %s/%s; btrfs filesystem resize max %s' % (v['vg'], v['name'], v['mount'])
     p.after = 'Next: remove the empty tail array, then restart the NAS.'
 
 
@@ -1102,6 +1140,7 @@ def _(e, q, p):
             p.set('%s/%s' % (c['sysctl'], f), int(q[k]), '%s (now %s)' % (f, c['tunables'].get(f)))
     if not p.steps:
         p.block('Choose at least one setting')
+    p.warn(EXPERIMENTAL)
     p.undo = 'Set the old values again. A restart also resets them.'
 
 
@@ -1121,7 +1160,7 @@ def _(e, q, p):
     if share not in [x[0] for x in shares(e)]:
         raise Fail('Choose a shared folder')
     t, lv = os.path.join(share, name), 'mdm_space_' + re.sub(r'\W', '_', name)
-    if os.path.exists(t) and (os.path.ismount(t) or os.listdir(t)):
+    if os.path.islink(t) or os.path.lexists(t) and (not os.path.isdir(t) or os.path.ismount(t) or os.listdir(t)):
         p.block('%s exists already and is not empty' % t)
     if any(v['name'] == lv for v in e['volumes']):
         p.block('That name is taken')
@@ -1137,6 +1176,7 @@ def _(e, q, p):
         save('mounts.json', [x for x in m if x['dir'] != t] + [dict(dev=dev, dir=t)])
     p.do(keep, '# remembered, and attached again at every start', 'Attach it again after a restart')
     p.warn('Snapshots, replication and Hyper Backup of the shared folder do not include this space. Use it for scratch data and working copies.')
+    p.warn(EXPERIMENTAL)
     p.warn('To remove or change the SSD cache in Storage Manager later, remove this space first.')
     p.locks.add('arrays')
     p.ask('yes')

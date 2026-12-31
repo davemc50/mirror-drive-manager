@@ -198,7 +198,7 @@ def clone(job, src, size, dst, to_file, retries=3, verify=True, start=0, live=Fa
     lock = None if to_file else exclusive(dst)
     if lock is not None:
         drop_partitions(lock, os.path.basename(dst))
-    d = os.open(dst, os.O_RDWR | os.O_CREAT, 0o600) if to_file else opend(dst, os.O_RDWR)
+    d = os.open(dst, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | (0 if start else os.O_EXCL), 0o600) if to_file else opend(dst, os.O_RDWR)
     if to_file:
         os.ftruncate(d, size)
     logcmd('ddrescue -d -r%d /dev/%s %s   # same job, done by the built-in copier' % (retries, src, dst), 0, 'running', 0)

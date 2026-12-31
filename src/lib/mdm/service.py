@@ -235,7 +235,7 @@ def watcher():
     while True:
         gone = orphaned(gone)
         try:
-            e = inv.everything()
+            e = inv.everything(light=True)
             new = track(e)
             station(e, [] if first else new)
             first = False

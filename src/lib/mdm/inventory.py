@@ -70,7 +70,7 @@ def table(name, secs):
             r['error'] = str(e)
         return r
     key = (secs, rd('/sys/block/%s/device/syno_disk_serial' % name), tuple(sorted(glob.glob('/sys/block/%s/%s*' % (name, name)))))
-    return cached('pt:' + name, key, 3600, read)
+    return cached('pt:' + name, key, 1e9, read)                # no expiry: a timed re-read would keep drives from sleeping
 
 
 def disks(md):
@@ -284,9 +284,10 @@ def system():
                 cpus=os.cpu_count(), load=rd('/proc/loadavg').split()[0], boot=rd('/proc/sys/kernel/random/boot_id'), sync_max=rdi('/proc/sys/dev/raid/speed_limit_max'), sync_min=rdi('/proc/sys/dev/raid/speed_limit_min'))
 
 
-def everything():
+def everything(light=False):
+    """light: only what /sys knows, for the background watcher. Reading LVM labels would keep sleeping drives awake."""
     md = arrays()
-    ds, lv, cs = disks(md), lvm(md), caches()
+    ds, lv, cs = disks(md), dict(pvs=[], vgs=[], lvs=[]) if light else lvm(md), [] if light else caches()
     pv = {os.path.basename(p['pv_name']): p for p in lv['pvs']}
     for a in md:
         p = pv.get(a['name'])

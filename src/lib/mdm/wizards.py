@@ -148,9 +148,9 @@ def _(e, pick):
 @wizard('retire', 'Retire a drive safely', 'For drives you sell, return or throw away: out of the NAS, wiped, checked and marked, with a record in the drive history.', 'disk', 'trash')
 def _(e, pick):
     d = inv.find(e['disks'], pick, 'Drive')
-    member = [a for a in e['arrays'] if any(m['disk'] == d['name'] for m in a['members'])]
-    r = [step('Is it still in use?', 'In use by %s. Use "Replace a drive" first, or take it out of each array.' % ', '.join(d['busy']) if d['busy'] else 'Not in use.', done=not d['busy'], manual=True)]
-    r += [step('Take it out of ' + a['name'], 'The array then runs with less protection.' if a['can_lose'] else 'Not possible: the array would lose its data.', op='array.remove' if a['role'] == 'data' and a['can_lose'] else None, params=dict(array=a['name'], member=next(m['dev'] for m in a['members'] if m['disk'] == d['name'])), why='' if a['role'] == 'data' and a['can_lose'] else 'DSM system array: pull the drive once and push it back, then DSM leaves it unused' if a['role'] == 'system' else 'No redundancy left') for a in member]
+    r = [step('Is it still in use?', 'In use by %s. Better: use "Replace a drive" first, so protection never drops.' % ', '.join(d['busy']) if d['busy'] else 'Not in use.', done=not d['busy'], manual=True)]
+    if d['busy']:
+        r.append(step('Take it out of its arrays', 'They then run with less protection, or none, until another drive takes its place.', op='disk.release', params=dict(disk=d['serial'])))
     r += [step('Insurance copy (optional)', 'A bit-for-bit image, in case you need something later.', op='disk.clone', params=dict(disk=d['serial'])),
           step('Wipe it', 'TRIM takes seconds on this SSD.' if d['trim'] else 'Zero-fill writes every sector and leaves a marker with the date.', done=bool(d['mark']), op='disk.trim' if d['trim'] and not lab() else 'disk.zerofill', params=dict(disk=d['serial']), why='Still in use' if d['busy'] else ''),
           step('Eject it', 'Then pull it from %s.' % d['bay'], op='disk.eject', params=dict(disk=d['serial']))]
