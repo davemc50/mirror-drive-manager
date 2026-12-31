@@ -1,0 +1,167 @@
+#!/usr/bin/python3 -I
+"""synoctl-md: Mirror Drive Manager on the command line. Same engine, same checks as the web interface.
+
+  synoctl-md status                          drives, arrays and volumes at a glance
+  synoctl-md actions disk|array|volume|system|cache [NAME]    what can be done, and if not, why not
+  synoctl-md plan  ACTION [key=value ...]    checks, commands and time estimate; changes nothing
+  synoctl-md run   ACTION [key=value ...] [--confirm WORD] [--wait]    do it
+  synoctl-md jobs | job ID | stop ID         running and past jobs
+  synoctl-md smart DRIVE | log [TEXT] | drives | speed | wizards | wizard NAME [PICK]
+  synoctl-md note SERIAL "text"              add a note to a drive
+
+Add --json for machine-readable output. Drives are named by serial number (or sata1), arrays md2, volumes vg1/volume_1.
+Exit codes: 0 fine, 1 refused or failed, 2 wrong usage, 3 service not running."""
+import json, os, socket, sys, time
+SOCK = os.environ.get('MDM_SOCK', '/run/mirror-drive-manager.sock')
+
+
+def ask(cmd, **q):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(660)
+    try:
+        s.connect(SOCK)
+    except OSError as e:
+        print('The service is not running, or you are not root (%s).' % e.strerror, file=sys.stderr)
+        sys.exit(3)
+    s.sendall(json.dumps(dict(q, cmd=cmd)).encode() + b'\n')
+    r = json.loads(s.makefile().readline() or '{"ok":false,"error":"no answer"}')
+    if not r['ok']:
+        if JS:
+            print(json.dumps(r))
+        else:
+            print('NO: ' + r['error'], file=sys.stderr)
+        sys.exit(1)
+    return r['data']
+
+
+def hum(n):
+    n = float(n)
+    for u in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if n < 1000 or u == 'TB':
+            return '%.4g %s' % (n, u)
+        n /= 1000
+
+
+def table(rows):
+    w = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        print('  '.join(str(c).ljust(w[i]) for i, c in enumerate(r)).rstrip())
+
+
+def show_plan(p):
+    print(p['title'])
+    for b in p['blocked']:
+        print('  NOT POSSIBLE: ' + b)
+    for k, t in (('facts', ''), ('warnings', 'Careful: ')):
+        for x in p[k]:
+            print('  ' + t + x)
+    for i, s in enumerate(p['steps']):
+        print('  %d. %s\n       $ %s' % (i + 1, s['desc'], s['show']))
+    print('  Time: %s%s' % (p['time'], ' (%s)' % p['basis'] if p['basis'] else ''))
+    if p['undo']:
+        print('  Undo: ' + p['undo'])
+    if p['confirm'] != 'none' and not p['blocked']:
+        print('  To run it, add: --confirm %s' % (json.dumps(p['word']) if p['confirm'] == 'type' else 'yes'))
+
+
+def show_job(j):
+    print('%s  %s  %s  %s%%  %s' % (j['id'], j['state'].upper(), j['title'], j['pct'], j['text']))
+    for w in j['warnings']:
+        print('  Careful: ' + w)
+    if j['error']:
+        print('  Error: ' + j['error'])
+    for k, v in j['result'].items():
+        print('  %s: %s' % (k, json.dumps(v) if isinstance(v, (list, dict)) else v))
+
+
+def main(a):
+    if not a or a[0] in ('-h', '--help', 'help'):
+        print(__doc__)
+        return 0
+    c, a = a[0], a[1:]
+    conf, wait = None, '--wait' in a
+    a = [x for x in a if x != '--wait']
+    if '--confirm' in a:
+        i = a.index('--confirm')
+        if i + 1 >= len(a):
+            return 2
+        conf = a[i + 1]
+        del a[i:i + 2]
+    if c == 'status':
+        e = ask('state')
+        if JS:
+            print(json.dumps(e))
+            return 0
+        print('%s, %s, Mirror Drive Manager %s%s' % (e['system']['model'], e['system']['dsm'], e['version'], '  ** LAB MODE **' if e['lab'] else ''))
+        table([['BAY', 'DEVICE', 'SERIAL', 'MODEL', 'SIZE', 'TEMP', 'HEALTH', 'USE']] + [[d['bay'], d['name'], d['serial'], d['model'], hum(d['bytes']), d['temp'] or '-', d['health'], ' '.join(d['busy']) or d['role']] for d in e['disks']])
+        if e['arrays']:
+            print()
+            table([['ARRAY', 'TYPE', 'SIZE', 'DRIVES', 'MAY LOSE', 'LIST', 'STATE', 'POOL']] + [[x['name'], x['level_text'], hum(x['bytes']), '%d/%d' % (x['in_sync'], x['disks']), x['can_lose'], 'on' if x['bitmap'] else 'off', '%s %s%%' % (x['action'], x['progress']['pct']) if x['progress'] else x['health'], x['vg'] or x['role_text']] for x in e['arrays']])
+        v = [x for x in e['volumes'] if not x['reserved']]
+        if v:
+            print()
+            table([['VOLUME', 'MOUNTED ON', 'FILES', 'SIZE', 'USED', 'ON', 'CACHE']] + [[x['vg'] + '/' + x['name'], x['mount'] or '-', x['fs'] or '-', hum(x['bytes']), hum(x['used']), '+'.join(s['pv'] for s in x['segments']), x['cache'] or '-'] for x in v])
+        if e['restart']:
+            print('\nRESTART NEEDED: ' + e['restart'])
+        return 0
+    if c == 'actions':
+        r = ask('actions', target=a[0] if a else 'system', name=a[1] if len(a) > 1 else '')
+        if JS:
+            print(json.dumps(r))
+        else:
+            table([['ACTION', 'WHAT', 'NOW?']] + [[o['name'], o['label'], 'yes' if not o['reason'] else 'no: ' + o['reason']] for o in r])
+        return 0
+    if c in ('plan', 'run'):
+        if not a:
+            return 2
+        q = {}
+        for x in a[1:]:
+            k, _, v = x.partition('=')
+            q[k] = v.split(',') if k == 'drives' else {'true': True, 'false': False}.get(v, v)
+        p = ask('plan', op=a[0], params=q)
+        if c == 'plan' or p['blocked']:
+            print(json.dumps(p)) if JS else show_plan(p)
+            return 1 if p['blocked'] else 0
+        j = ask('run', op=a[0], params=q, fingerprint=p['fingerprint'], confirm=conf)
+        while wait and j['state'] == 'running':
+            time.sleep(1)
+            j = ask('job', id=j['id'])
+        print(json.dumps(j)) if JS else show_job(j)
+        return 1 if j['state'] not in ('running', 'done') else 0
+    if c == 'jobs':
+        r = ask('jobs', n=30)
+        print(json.dumps(r)) if JS else [show_job(j) for j in r]
+        return 0
+    simple = dict(job=('id',), stop=('id',), smart=('disk',), log=('find',), drives=(), speed=(), wizards=(), wizard=('name', 'pick'), note=('serial', 'text'), timings=(), hello=(), describe=('op',))
+    if c not in simple:
+        print(__doc__)
+        return 2
+    r = ask(c, **dict(zip(simple[c], a)))
+    if c == 'log' and not JS:
+        for x in r['changes'][::-1]:
+            print('%s  [%s]  %s  # rc=%s' % (x['t'], x['job'] or '-', x['cmd'], x['rc']))
+    elif c == 'job' and not JS:
+        show_job(r)
+    elif c == 'smart' and not JS:
+        print('%s %s: %s, %d errors logged' % (r['bay'], r['serial'], r['health'], r['errors']))
+        if r['attrs']:
+            table([['ID', 'NAME', 'NOW', 'WORST', 'LIMIT', 'RAW', '']] + [[x['id'], x['name'], x['value'], x['worst'], x['limit'], x['raw'], '' if x['level'] == 'ok' else x['level'].upper()] for x in r['attrs']])
+        for x in r['info']:
+            print('%s: %s' % tuple(x))
+    elif c == 'wizard' and not JS:
+        print(r['title'])
+        for s in r['steps']:
+            print(' [%s] %s: %s%s' % ('x' if s['done'] else '>' if s['next'] else ' ', s['title'], s['text'], ' (%s)' % s['why'] if s['why'] else ''))
+            if s['op'] and not s['done']:
+                print('       synoctl-md plan %s %s' % (s['op'], ' '.join('%s=%s' % kv for kv in s['params'].items())))
+    else:
+        print(json.dumps(r, indent=None if JS else 1))
+    return 0
+
+
+JS = '--json' in sys.argv
+if __name__ == '__main__':
+    try:
+        sys.exit(main([x for x in sys.argv[1:] if x != '--json']))
+    except (BrokenPipeError, KeyboardInterrupt):
+        sys.exit(1)

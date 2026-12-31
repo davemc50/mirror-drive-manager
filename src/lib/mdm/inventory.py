@@ -27,13 +27,13 @@ def forget():
 def disk_names():
     names = sorted(os.listdir('/sys/block'), key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', s)])
     if lab():
-        return [n for n in names if n.startswith('loop') and 'mdmlab' in rd('/sys/block/%s/loop/backing_file' % n)]
+        return [n for n in names if n.startswith('loop') and 'mdmlab' in rd('/sys/block/%s/loop/backing_file' % n) or n.startswith('dm-') and rd('/sys/block/%s/dm/name' % n).startswith('mdmlab')]
     return [n for n in names if DISK.match(n)]
 
 
 def owner(dev):
     """Disk name for a partition or disk name."""
-    m = re.match(r'^((?:sata|sas|loop)\d+|nvme\d+n\d+)(?:p\d+)?$', dev) or re.match(r'^(sd[a-z]+)\d*$', dev)
+    m = re.match(r'^((?:sata|sas|loop|dm-)\d+|nvme\d+n\d+)(?:p\d+)?$', dev) or re.match(r'^(sd[a-z]+)\d*$', dev)
     return m.group(1) if m else ''
 
 
@@ -77,7 +77,7 @@ def disks(md):
         secs = rdi(s + 'size')
         if not secs:
             continue
-        isloop, link = n.startswith('loop'), os.path.realpath(s + 'device')
+        isloop, link = n.startswith(('loop', 'dm-')), os.path.realpath(s + 'device')
         host = re.search(r'/(host\d+)/', link)
         pt = table(n, secs)
         bay = rd(d + 'id')
@@ -88,7 +88,7 @@ def disks(md):
                  table_error=pt.get('error', ''), trim=rdi(s + 'queue/discard_max_bytes') > 0,
                  queue_depth=rdi(s + 'device/queue_depth'), read_ahead=rdi(s + 'queue/read_ahead_kb'))
         if isloop:
-            f = os.path.basename(rd(s + 'loop/backing_file'))
+            f = os.path.basename(rd(s + 'loop/backing_file')) or rd(s + 'dm/name').replace('mdmlab_', '')
             x.update(serial='LAB-' + f.split('.')[0].upper(), model='Virtual drive', bay='Lab ' + n[4:], kind='HDD')
         else:
             x['bay'] = bay if not bay.isdigit() else 'Drive ' + bay

@@ -1,0 +1,16 @@
+{
+  "window.js": {
+    "MirrorDriveManager.Instance": {
+      "type": "app",
+      "title": "Mirror Drive Manager",
+      "desc": "Mirror drives, arrays and volumes in the open",
+      "icon": "images/icon_{0}.png",
+      "allowMultiInstance": false,
+      "allUsers": false,
+      "hidden": false,
+      "appWindow": "MirrorDriveManager.MainWindow",
+      "depend": ["MirrorDriveManager.MainWindow"]
+    },
+    "MirrorDriveManager.MainWindow": { "type": "lib", "depend": [] }
+  }
+}

@@ -36,5 +36,5 @@ up(){
   sync_wait; echo "LAB: $1 is up"; }
 fs(){ pvcreate -ff -y "$@" >/dev/null && vgcreate -s 4M $VG "$@" >/dev/null && lvm lvcreate -y -Zn -l 100%FREE -n volume_1 $VG >/dev/null || die lvm
   mkfs.btrfs -f /dev/$VG/volume_1 >/dev/null 2>&1 || die mkfs; mount /dev/$VG/volume_1 $M || die mount
-  for i in 1 2 3 4 5 6 7 8; do head -c 20M /dev/urandom > $M/f$i; done; (cd $M && sha256sum f* > $ST/lab.sha256); sync; }
+  for i in 1 2 3 4 5 6 7 8; do { openssl enc -aes-128-ctr -pass pass:lab$i$RANDOM -nosalt < /dev/zero 2>/dev/null || true; } | head -c 20M > $M/f$i; done; (cd $M && sha256sum f* > $ST/lab.sha256); sync; }
 case $1 in up) up ${2:-shr};; down) down;; check) sync; echo 3 > /proc/sys/vm/drop_caches; (cd $M && sha256sum -c --quiet $ST/lab.sha256) && echo "LAB: data intact";; *) sed -n 2,7p $0;; esac

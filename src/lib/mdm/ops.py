@@ -63,7 +63,9 @@ def fingerprint(e):
 def make(name, params, e=None):
     if name not in OPS:
         raise Fail('Unknown action: ' + str(name))
-    e = e or inv.everything()
+    if e is None:
+        inv.forget()                                    # a plan is never based on cached facts
+        e = inv.everything()
     p = Plan(name, params)
     try:
         OPS[name]['fn'](e, params, p)
@@ -353,7 +355,7 @@ VERIFY = dict(name='verify', label='Check afterwards', type='choice', default='s
 
 
 @op('disk.zerofill', 'Wipe', 'disk', 'Writes zeros over the whole drive, then puts a marker on it: date, byte count, and one partition called "zerofilled". For drives you sell, return or reuse.', 'Zero-fill (wipe)',
-    [dict(name='random', label='Overwrite with random data first', type='bool', default=False, tip='An extra pass. On modern drives one pass of zeros is already beyond recovery by software; choose this only if a policy asks for it.'), VERIFY], danger=True)
+    [dict(name='random', label='Overwrite with random data first', type='bool', default=False, tip='An extra pass with one random 4 MB block, repeated over the drive. On modern drives one pass of zeros is already beyond recovery by software; choose this only if a policy asks for it.'), VERIFY], danger=True)
 def _(e, q, p):
     d = disk(e, q)
     wipeable(e, d, p)
@@ -1187,6 +1189,25 @@ def choices(e, source, q):
     return []
 
 
+def kernel():
+    return tuple(int(x) for x in re.findall(r'\d+', os.uname().release)[:2])
+
+
+def never(target):
+    """Things Linux md, LVM or other systems can do and this NAS can't, with the honest reason."""
+    k, v = kernel(), os.uname().release
+    app = 'The kernel here (%s) may support it, but this app does not offer it' % v
+    old = lambda need, what: app if k >= need else '%s needs Linux %d.%d or newer; DSM on this NAS runs %s' % (what, need[0], need[1], v)
+    r = dict(array=[('SSD write journal', 'Logs each write on an SSD first, which closes the RAID 5/6 "write hole" after a power cut.', old((4, 10), 'A dependable write journal')),
+                    ('Partial parity log', 'Closes the RAID 5 write hole without an extra SSD.', old((4, 12), 'The partial parity log')),
+                    ('Checksums on every drive (dm-integrity)', 'Lets RAID find out which drive is wrong, not only that something is wrong.', 'DSM does not ship the dm-integrity module. Btrfs checksums on shared folders do part of this job. Plain Linux can do it; TrueNAS does it with ZFS')],
+             volume=[('Shrink an ext4 volume while in use', 'Ext4 can only shrink when it is not mounted.', 'No Linux system can do this online, and DSM has no way to unmount a volume for it. Btrfs volumes can shrink')],
+             cache=[('Shrink the cache', 'Give part of the SSDs back without starting again.', "Synology's cache has a fixed size. Remove it and create a smaller one in Storage Manager"),
+                    ('LVM cache or bcache', 'The standard Linux caches, with more settings and live resizing.', "DSM ships only Synology's own version of flashcache. Plain Linux and Proxmox offer both")],
+             system=[('ZFS pools', 'Checksums, snapshots and RAID in one.', 'DSM has no ZFS. TrueNAS is built on it')]).get(target, [])
+    return [dict(name='', label=a, group='Not on this NAS', tip=b, danger=False, params=[], reason=c, never=True) for a, b, c in r]
+
+
 def catalog(e, target, name):
     """All actions for one thing, each with the reason if it can't be used now."""
     r = []
@@ -1209,4 +1230,124 @@ def catalog(e, target, name):
         if b and not (needs and b == ['Choose at least one setting']) and not (len([x for x in ps if len(x.get('choices', [])) > 1 and 'source' in x]) and 'choose' not in b[0].lower() and o['name'] in ('disk.clone', 'array.replace', 'array.remove', 'disk.layout')):
             why = b[0]
         r.append(dict(name=o['name'], label=o['label'], group=o['group'], tip=o['tip'], danger=o['danger'], params=ps, reason=why))
-    return r
+    return r + never(target)
+
+
+# ================================================================ volume speed and A/B
+@op('volume.speed', 'Speed', 'volume', 'Measures what the whole stack delivers: arrays, cache and file system together. Writes a temporary 1 GB file and removes it.', 'Speed test',
+    [dict(name='secs', label='Time per test', type='choice', default='10', choices=[['5', '5 seconds'], ['10', '10 seconds'], ['30', '30 seconds (steadier)']])])
+def _(e, q, p):
+    v = vol(e, q)
+    test_ready(e, v, p)
+    secs = int(q.get('secs', 10))
+
+    def fn(job):
+        r = {}
+        try:
+            for i, t in enumerate(media.TESTS):
+                job.check()
+                job.progress(i, len(media.TESTS), media.TESTS[t][0])
+                r[t] = media.volume_test(v['mount'], t, secs, '256M' if lab() else '1G')
+        finally:
+            media.cleanup_test(v['mount'])
+        rec = dict(kind='volume', t=now(), volume=q['volume'], results=r)
+        job.result.update(rec)
+        from .util import append
+        append('speed.jsonl', rec)
+    p.do(fn, 'fio --filename=%s/.mdm-speedtest --size=1G --direct=1 …   # %d tests, see the log' % (v['mount'], len(media.TESTS)), 'Run %d tests' % len(media.TESTS))
+    p.secs = len(media.TESTS) * (secs + 4)
+
+
+def test_ready(e, v, p):
+    if not v['mount'] or v['ro']:
+        p.block('The volume is not writable')
+    elif v['free'] < (5e9 if not lab() else 400e6):
+        p.block('Needs 5 GB of free space')
+    for a in e['arrays']:
+        if a['action'] != 'idle':
+            p.block('%s is busy (%s); the result would mean nothing' % (a['name'], a['action']))
+    p.locks |= {'speed', 'arrays'}
+
+
+AB = {'stripe:1024:4096': 'Stripe cache: 1024 (A) or 4096 (B)', 'stripe:4096:16384': 'Stripe cache: 4096 (A) or 16384 (B)', 'ahead:128:2048': 'Read-ahead: 128 KB (A) or 2 MB (B)', 'bitmap:off:on': 'Change list: off (A) or on (B)',
+      'ncq:31:1': 'Command queue: on (A) or off (B)', 'cacheseq:1024:0': 'SSD cache: skip long reads (A) or cache everything (B)', 'none:1:1': 'No change at all (shows how much results vary by themselves)'}
+
+
+@op('volume.ab', 'Speed', 'volume', 'Tries a setting both ways, in turns (A, B, A, B…), and only names a winner when the results are clearly apart. The old setting always comes back at the end.', 'Compare A and B',
+    [dict(name='what', label='Compare', type='choice', default='stripe:4096:16384', choices=[[k, v] for k, v in AB.items()]),
+     dict(name='test', label='With this work', type='choice', default='seqwrite', choices=[[k, v[0]] for k, v in media.TESTS.items()], tip='Pick the kind of work you care about. A setting can help one and hurt another.'),
+     dict(name='rounds', label='Rounds', type='choice', default='3', choices=[['2', '2'], ['3', '3'], ['5', '5 (surer)']]), dict(name='secs', label='Time per run', type='choice', default='10', choices=[['5', '5 seconds'], ['10', '10 seconds'], ['30', '30 seconds']])])
+def _(e, q, p):
+    v = vol(e, q)
+    test_ready(e, v, p)
+    what, va, vb = q.get('what', '').split(':')
+    arr = [a for a in e['arrays'] if a['name'] in {s['pv'] for s in v['segments']}]
+    ds = [d for d in e['disks'] if d['name'] in {m['disk'] for a in arr for m in a['members']}]
+    test, rounds, secs = q.get('test', 'seqwrite'), int(q.get('rounds', 3)), int(q.get('secs', 10))
+    par = [a for a in arr if a['level'] in ('raid5', 'raid6')]
+    if what == 'stripe':
+        if not par:
+            p.block('Only RAID 5 and 6 have a stripe cache')
+        for x in (va, vb):
+            if int(x) * 4096 * sum(a['disks'] for a in par) > e['system']['mem_free'] * .6:
+                p.block('Not enough free RAM for a stripe cache of ' + x)
+        items = [(md(a) + 'stripe_cache_size', a['stripe_cache']) for a in par]
+    elif what == 'ahead':
+        items = [('/sys/block/%s/queue/read_ahead_kb' % a['name'], a['read_ahead']) for a in arr]
+        top = os.path.basename(os.path.realpath(v.get('top') or v['dev']))
+        items.append(('/sys/block/%s/queue/read_ahead_kb' % top, rdi('/sys/block/%s/queue/read_ahead_kb' % top)))
+    elif what == 'ncq':
+        if any(d['lab'] for d in ds):
+            p.block('Virtual drives have no command queue')
+        items = [('/sys/block/%s/device/queue_depth' % d['name'], d['queue_depth']) for d in ds]
+    elif what == 'cacheseq':
+        c = next((c for c in e['caches'] if c['name'] == v['cache'] and 'sysctl' in c), None)
+        if not c:
+            p.block('This volume has no SSD cache')
+        items = [(c['sysctl'] + '/skip_seq_thresh_kb', c['tunables']['skip_seq_thresh_kb'])] if c else []
+    elif what == 'bitmap':
+        items = []
+        if any(a['metadata'] == '0.90' or a['level'] in ('raid0', 'linear') for a in arr):
+            p.block('This array type can not have a change list')
+    else:
+        items = []
+
+    def apply(x):
+        if what == 'bitmap':
+            for a in arr:
+                on = rd(md(a) + 'bitmap/location', 'none') not in ('none', '')
+                if on != (x == 'on'):
+                    run(bitmap_on(a) if x == 'on' else bitmap_off(a), change=True)
+        for f, _ in items:
+            write_sys(f, x)
+
+    def restore():
+        if what == 'bitmap':
+            for a in arr:
+                on = rd(md(a) + 'bitmap/location', 'none') not in ('none', '')
+                if on != a['bitmap']:
+                    run(bitmap_on(a) if a['bitmap'] else bitmap_off(a), change=True, check=False)
+        for f, x in items:
+            write_sys(f, x)
+
+    def fn(job):
+        r, n = dict(a=[], b=[]), 0
+        size = '256M' if lab() else '2G'
+        try:
+            media.volume_test(v['mount'], test, 3, size)                     # warm-up, not counted
+            for i in range(rounds):
+                for k, x in ((('a', va), ('b', vb)) if i % 2 == 0 else (('b', vb), ('a', va))):
+                    job.check()
+                    apply(x)
+                    job.progress(n, rounds * 2, 'Round %d of %d, %s' % (i + 1, rounds, k.upper()))
+                    r[k].append(media.volume_test(v['mount'], test, secs, size))
+                    n += 1
+        finally:
+            restore()
+            media.cleanup_test(v['mount'])
+        rec = dict(kind='ab', t=now(), volume=q['volume'], what=AB[q['what']], test=media.TESTS[test][0], unit=media.TESTS[test][3], runs_a=r['a'], runs_b=r['b'], **media.compare(r['a'], r['b']))
+        job.result.update(rec)
+        from .util import append
+        append('speed.jsonl', rec)
+    p.do(fn, 'for round in 1..%d: set A; fio …; set B; fio …; then restore' % rounds, '%s, with "%s"' % (AB.get(q.get('what'), '?'), media.TESTS[test][0]))
+    p.secs = rounds * 2 * (secs + 4) + 8

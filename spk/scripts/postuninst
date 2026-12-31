@@ -1,0 +1,3 @@
+#!/bin/sh
+# The root service notices by itself that the package is gone, and removes itself within a few minutes.
+exit 0

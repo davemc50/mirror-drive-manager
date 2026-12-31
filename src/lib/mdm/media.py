@@ -84,7 +84,7 @@ def zerofill(job, disk, size, secs, random_first=False, verify='sample', start=0
         for i, (what, fill) in enumerate(passes):
             m, w = buf(BLOCK, fill), opend(dev, os.O_WRONLY)
             t, off, t0 = time.time(), start, start
-            logcmd('dd if=/dev/%s of=%s bs=4M oflag=direct conv=noerror%s' % ('urandom' if fill else 'zero', dev, ' seek=%d' % (start // BLOCK) if start else ''), 0, 'running', 0)
+            logcmd('%s of=%s bs=4M oflag=direct%s' % ('# one random 4 MB block, repeated: dd' if fill else 'dd if=/dev/zero', dev, ' seek=%d' % (start // BLOCK) if start else ''), 0, 'running', 0)
             try:
                 while off < size:
                     job.check()
