@@ -7,6 +7,7 @@ STATE=/usr/local/etc/mirror-drive-manager
 rm -f /usr/local/etc/rc.d/mirror-drive-manager.sh /usr/local/lib/systemd/system/mirror-drive-manager.service /usr/local/bin/synoctl-md
 rm -rf /usr/local/lib/mirror-drive-manager /usr/local/lib/mirror-drive-manager.old /usr/local/lib/mirror-drive-manager.new
 [ "$1" = --purge ] && rm -rf $STATE
+rm -f /run/mirror-drive-manager.sock
 echo "Mirror Drive Manager service removed."
-systemctl stop mirror-drive-manager 2>/dev/null; systemctl daemon-reload; rm -f /run/mirror-drive-manager.sock
+systemctl stop mirror-drive-manager 2>/dev/null; systemctl daemon-reload
 exit 0
