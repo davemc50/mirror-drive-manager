@@ -1,0 +1,31 @@
+name: release
+# Pushing a tag like v0.10.0 runs the tests, builds the package and publishes it as a preview release.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0        # the build number is the number of commits
+      - name: The tag must match the VERSION file
+        run: test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+      - run: python3 tests/test_unit.py
+      - run: python3 tests/test_sim.py
+      - run: tools/build.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum *.spk > SHA256SUMS.txt)
+          awk -v v="## $(cat VERSION)" 'index($0, "## ") == 1 { on = (index($0, v) == 1); next } on' CHANGELOG.md > notes.md
+          cat >> notes.md <<'N'
+          **This is a preview.** Tested on a DS920+ (Intel) with DSM 7.4.1. Not tested: ARM models, real SSDs, and network drives between two separate machines. Have a backup before you change arrays.
+
+          To install: download the `.spk` file, then Package Center, Manual Install. The [README](https://github.com/davemc50/mirror-drive-manager#install) has the steps.
+          N
+          gh release create "$GITHUB_REF_NAME" dist/*.spk dist/SHA256SUMS.txt --prerelease --verify-tag --title "Mirror Drive Manager $(cat VERSION) (preview)" --notes-file notes.md

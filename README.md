@@ -6,7 +6,7 @@ Your Synology keeps its data on Linux *mirror drives* (md), the same open-source
 
 ![Drives, arrays, pool and volume in one picture](docs/img/overview.png)
 
-> **Status: 0.10, a preview.** Tested on a DS920+ with DSM 7.4.1. The SSD features have only been tested on virtual drives, and network drives only within one NAS so far. Have a backup before you change arrays. No tool replaces one.
+> **Status: 0.10, a preview.** Tested on a DS920+ (Intel) with DSM 7.4.1, not yet on ARM models. The SSD features have only been tested on virtual drives, and network drives only within one NAS so far. Have a backup before you change arrays. No tool replaces one.
 
 ## What you get
 
