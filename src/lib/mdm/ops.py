@@ -1,7 +1,7 @@
 """Every action, as a plan first. A plan holds the checks, the reasons it can't be done, warnings, the exact commands,
 a time estimate and how strongly it must be confirmed. Nothing here changes anything until Plan.steps are run by a job."""
 import glob, hashlib, json, os, re, time
-from . import dsmreg, gpt, inventory as inv, media
+from . import dsmreg, gpt, inventory as inv, media, netdrive
 from .util import Fail, estimate, human, lab, learn, load, now, out, quote, rd, rdi, run, save, span, spath, write_sys
 
 OPS = {}
@@ -41,8 +41,13 @@ class Plan:
             self.confirm, self.word = level, word or self.word
 
     def public(self, fp):
-        return dict(op=self.op, title=self.title, params=self.params, blocked=self.blocked, warnings=self.warnings, facts=self.facts, undo=self.undo, after=self.after,
+        return dict(op=self.op, title=self.title, params=masked(self.params), blocked=self.blocked, warnings=self.warnings, facts=self.facts, undo=self.undo, after=self.after,
                     steps=[dict(show=s['show'], desc=s['desc']) for s in self.steps], seconds=round(self.secs), time=span(self.secs), basis=self.basis, confirm=self.confirm, word=self.word, fingerprint=fp)
+
+
+def masked(q):
+    """Passwords are never shown, stored with a job, or logged."""
+    return {k: '******' if k == 'password' and v else v for k, v in q.items()}
 
 
 def op(name, group, target, tip, label, params=(), danger=False):
@@ -155,6 +160,9 @@ def dsm_note(p):
 
 # ================================================================ drives: health
 def smart_ok(d, p):
+    if d.get('net'):
+        p.block('The health of a network drive is known only to the machine that lends it')
+        return
     if d['lab']:
         p.block('Virtual drives have no SMART')
 
@@ -223,7 +231,9 @@ def detach_step(d):
 
 
 def real(d, p):
-    if d['lab']:
+    if d.get('net'):
+        p.block('A network drive has no bay and no power switch. Use "Disconnect network drive"')
+    elif d['lab']:
         p.block('Virtual drives have no port or power switch')
     elif not d['host']:
         p.block('This kind of drive can not be switched off separately')
@@ -356,8 +366,8 @@ def wipeable(e, d, p):
         p.block('Lab mode only touches virtual drives')
     if d['busy']:
         p.block('%s (%s) is in use by %s. Take it out of there first' % (d['bay'], d['serial'], ', '.join(d['busy'])))
-    if not d['serial']:
-        p.block('The drive has no readable serial number, so it can not be identified safely')
+    if d['unsure']:
+        p.block('The drive can not be told apart safely: ' + d['unsure'])
     p.locks.add('disk:' + d['serial'])
     p.facts.append('%s, %s, serial %s, %s' % (d['bay'], d['model'], d['serial'], human(d['bytes'])))
     if d['parts']:
@@ -425,6 +435,9 @@ def _(e, q, p):
 def _(e, q, p):
     d = disk(e, q)
     wipeable(e, d, p)
+    if d.get('net'):
+        p.block('The erase command does not travel over the network. Use zero-fill')
+        return
     if d['lab'] or d['kind'] == 'NVMe':
         p.block('Virtual drives have no secure erase' if d['lab'] else 'NVMe drives use a different command (nvme format). Use TRIM here')
         return
@@ -647,6 +660,31 @@ def free_parts(e, need, also_blank=False):
     return r
 
 
+def net_member(e, a, part, p, brief=True):
+    """Rules for a network drive in an array. Losing the network must never cost data. Returns True for a network drive."""
+    d = next((x for x in e['disks'] if x['name'] == inv.owner(part)), {})
+    if not d.get('net'):
+        return False
+    if a['role'] != 'data':
+        p.block('%s must not depend on the network: %s' % (a['name'], 'DSM itself runs from it' if a['role'] == 'system' else 'a cache has to be faster than the drives'))
+    if not brief:
+        p.block('This would make a network drive a permanent part of the array. They are only offered as temporary help, where the array can go on without them')
+    can = {'raid1': a['disks'] - 1, 'raid5': 1, 'raid6': 2}.get(a['level'], 0)
+    if sum(1 for m in a['members'] if m['disk'].startswith('iscsi')) + 1 > can:
+        p.block('If the network dropped, %s would lose more drives than it can stand' % a['name'])
+    if not d['net']['online']:
+        p.block('The network connection to this drive is lost')
+    p.warn(netdrive.STALL + ' When it is back, the drive rejoins by itself and only changes are copied.')
+    p.warn('Writing is now as slow as the network. Use this to bridge the time until a real drive arrives.')
+    return True
+
+
+def net_slow(p, size):
+    s = size / 100e6
+    if s > p.secs:
+        p.secs, p.basis = s, 'a 1 Gbit/s network'
+
+
 def examine(dev):
     t = out('mdadm', '--examine', '/dev/' + dev)
     g = lambda k: (re.search(k + r' : (.+)', t) or [0, ''])[1].strip()
@@ -666,6 +704,10 @@ def _(e, q, p):
     if part not in [x[0] for x in free_parts(e, a['component'])]:
         raise Fail('Choose a free partition of at least %s. A blank drive needs a partition layout first' % human(a['component']))
     ex, known = examine(part), uuid_of(a)
+    net = net_member(e, a, part, p)
+    if net and not a['bitmap']:
+        p.cmd(*bitmap_on(a), desc='Keep a list of changes, so a short network outage costs minutes, not hours')
+        a = dict(a, bitmap=True)
     again = bool(ex['uuid']) and ex['uuid'] == known
     if ex['uuid'] and not again:
         p.warn('The partition was part of another array (%s). That data will be overwritten.' % ex['uuid'])
@@ -679,9 +721,11 @@ def _(e, q, p):
         p.do(wait(a['name'], 'rejoin', 0), 'watch cat /proc/mdstat', 'Wait until the array is complete')
         p.secs = 60
     else:
-        p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the drive' + ('' if a['degraded'] else ' as a spare'))
+        p.cmd('mdadm', '/dev/' + a['name'], '--add', *(['--write-mostly'] if net and a['level'] == 'raid1' else []) + ['/dev/' + part], desc='Add the drive' + ('' if a['degraded'] else ' as a spare') + (', and read from it only if there is no other way' if net and a['level'] == 'raid1' else ''))
         if a['degraded']:
             add_wait(p, a, 'recovery', 'Rebuild onto the drive')
+            if net:
+                net_slow(p, a['component'])
     p.locks |= {'arrays'}
     p.ask('yes')
 
@@ -704,9 +748,14 @@ def _(e, q, p):
         p.block('Old and new are on the same drive')
     if any(x['disk'] == inv.owner(part) for x in a['members']):
         p.block('The new drive is already in this array; two members on one drive would defeat the protection')
-    p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the new drive as a spare')
+    net = net_member(e, a, part, p)
+    if net and not a['bitmap']:
+        p.cmd(*bitmap_on(a), desc='Keep a list of changes, so a short network outage costs minutes, not hours')
+    p.cmd('mdadm', '/dev/' + a['name'], '--add', *(['--write-mostly'] if net and a['level'] == 'raid1' else []) + ['/dev/' + part], desc='Add the new drive as a spare')
     p.cmd('mdadm', '/dev/' + a['name'], '--replace', '/dev/' + m, '--with', '/dev/' + part, desc='Copy the old member onto it')
     add_wait(p, a, 'recovery', 'Wait for the copy')
+    if net:
+        net_slow(p, a['component'])
     p.cmd('mdadm', '/dev/' + a['name'], '--remove', '/dev/' + m, desc='Take the old drive out')
     p.locks.add('arrays')
     p.ask('yes')
@@ -745,10 +794,13 @@ def _(e, q, p):
         raise Fail('Only for mirrors (RAID 1); this is %s' % a['level_text'])
     reshape_ready(e, a, p)
     part = new_parts(e, a, q, p)
-    p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the drive')
+    net = net_member(e, a, part, p)
+    p.cmd('mdadm', '/dev/' + a['name'], '--add', *(['--write-mostly'] if net else []) + ['/dev/' + part], desc='Add the drive')
     p.cmd('mdadm', '--grow', '/dev/' + a['name'], '--raid-devices=%d' % (a['disks'] + 1), desc='Use it as copy number %d' % (a['disks'] + 1))
     add_wait(p, a, 'recovery', 'Copy the data')
-    if a['bitmap']:
+    if net:
+        net_slow(p, a['component'])
+    if a['bitmap'] or net:
         p.cmd(*bitmap_on(a), desc='Turn the change list back on')
     p.locks.add('arrays')
     p.ask('yes')
@@ -765,10 +817,13 @@ def _(e, q, p):
         p.block('The array uses an unusual layout (%s), so the fast way does not work' % a['layout'])
     reshape_ready(e, a, p)
     part = new_parts(e, a, q, p)
+    net = net_member(e, dict(a, level='raid6'), part, p)
     p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the new drive')
     p.cmd('mdadm', '--grow', '/dev/' + a['name'], '--level=6', '--raid-devices=%d' % (a['disks'] + 1), '--layout=preserve', desc='Switch to RAID 6, keeping data and first parity in place')
     add_wait(p, a, 'recovery', 'Build the second parity')
-    if a['bitmap']:
+    if net:
+        net_slow(p, a['component'])
+    if a['bitmap'] or net:
         p.cmd(*bitmap_on(a), desc='Turn the change list back on')
     p.locks.add('arrays')
     p.ask('type', 'CONVERT')
@@ -785,6 +840,7 @@ def _(e, q, p):
         raise Fail('Only for a mirror of exactly two drives')
     reshape_ready(e, a, p)
     part = new_parts(e, a, q, p)
+    net_member(e, a, part, p, False)
     p.cmd('mdadm', '--grow', '/dev/' + a['name'], '--level=5', desc='A two-drive RAID 5 is the same as a mirror, so this is instant')
     p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the third drive')
     p.cmd('mdadm', '--grow', '/dev/' + a['name'], '--raid-devices=3', desc='Spread the data over three drives')
@@ -806,6 +862,7 @@ def _(e, q, p):
         p.block('This RAID 6 was made the fast way (layout %s), with all second parity on one drive. md can not widen it without a full rewrite; DSM does that with Add Drive in Storage Manager' % a['layout'])
     reshape_ready(e, a, p)
     part = new_parts(e, a, q, p)
+    net_member(e, a, part, p, False)
     p.cmd('mdadm', '/dev/' + a['name'], '--add', '/dev/' + part, desc='Add the drive')
     p.cmd('mdadm', '--grow', '/dev/' + a['name'], '--raid-devices=%d' % (a['disks'] + 1), desc='Spread the data over %d drives' % (a['disks'] + 1))
     add_wait(p, a, 'reshape', 'Wait for the spread')
@@ -827,6 +884,8 @@ def _(e, q, p):
         raise Fail('RAID %s needs at least %d drives' % (lvl, need))
     n = next(i for i in range(20, 120) if not os.path.exists('/sys/block/md%d' % i))
     size = min(d['bytes'] for d in ds) // (1 << 20) - 2
+    if any(d.get('net') for d in ds):
+        p.block('A new array on a network drive would stop whenever the network does. Use the network drive as a folder instead')
     for d in ds:
         wipeable(e, d, p)
         p.cmd('parted', '-s', '/dev/' + d['name'], 'mklabel', 'gpt', 'mkpart', 'mdm', '1MiB', '%dMiB' % size, desc='One partition on ' + d['bay'])
@@ -1184,7 +1243,7 @@ def _(e, q, p):
 
 @op('ssd.space_remove', 'Cache', 'system', 'Removes a fast folder made here, with everything in it.', 'Remove SSD folder', [dict(name='dir', label='Folder', type='choice', source='spaces')], danger=True)
 def _(e, q, p):
-    m = next((x for x in load('mounts.json', []) if x['dir'] == q.get('dir')), None)
+    m = next((x for x in load('mounts.json', []) if x['dir'] == q.get('dir') and 'net' not in x), None)
     if not m:
         raise Fail('Choose a folder that was made here')
     if os.path.ismount(m['dir']):
@@ -1194,11 +1253,132 @@ def _(e, q, p):
     p.ask('type', 'DELETE')
 
 
+# ================================================================ network drives
+@op('net.connect', 'Network drives', 'system', 'Uses a disk that another NAS or server lends over the network (iSCSI) as if it sat in a bay. Slower than a real drive, but it can stand in while you wait for one. On the other Synology: SAN Manager, create a LUN and a target.', 'Connect a network drive',
+    [dict(name='host', label='Name or address', type='text', tip='The NAS or server that lends the drive. A name is better than a number: numbers change.'),
+     dict(name='iqn', label='Target (IQN)', type='text', optional=True, tip='Leave empty to look it up. It starts with iqn.'),
+     dict(name='user', label='CHAP name', type='text', optional=True, tip='Only if the target asks for a login. Recommended: without it, anyone in your network can use the drive.'),
+     dict(name='password', label='CHAP password', type='password', optional=True, tip='Kept in a file only root can read. Never shown or logged.'),
+     dict(name='port', label='Port', type='number', default=3260)])
+def _(e, q, p):
+    host, iqn, user, pw = (str(q.get(k) or '').strip() for k in ('host', 'iqn', 'user', 'password'))
+    try:
+        port = int(q.get('port') or 3260)
+    except ValueError:
+        port = 0
+    netdrive.address(host, port)
+    if bool(user) != bool(pw):
+        p.block('Give both the CHAP name and the password, or neither')
+    if user and (not re.match(r'^[\w.:@-]{1,223}$', user) or not re.match(r'^[\x21-\x7e]{12,16}$', pw)):
+        p.block('A CHAP password has 12 to 16 characters without spaces')
+    if not iqn:
+        t = netdrive.offered(host, port)
+        if len(t) != 1:
+            raise Fail('%s offers %d targets: %s. Copy the right one into the field' % (host, len(t), ', '.join(t)) if t else '%s answers, but offers no target to this NAS. Create one in SAN Manager there, or type its IQN' % host)
+        iqn = t[0]
+    if not re.match(r'^(iqn|eui|naa)\.[A-Za-z0-9.:_-]{3,220}$', iqn):
+        p.block('That is not a valid IQN')
+    if lab() and 'mdmlab' not in iqn:
+        p.block('Lab mode only touches virtual drives')
+    if iqn in netdrive.records() or netdrive.session(iqn):
+        p.block('That target is connected already')
+    p.facts.append('Target %s on %s' % (iqn, host))
+    p.do(netdrive.connect(iqn, host, port, user, pw), 'iscsiadm -m node -T %s -p %s:%d --login' % (iqn, host, port), 'Connect, and give up on a dead network after %d seconds instead of 120' % netdrive.WAIT)
+    if not user:
+        p.warn('No login is used: anyone in your network who knows the name can read and overwrite this drive. Fine for a short time in a network you trust.')
+    p.warn('The drive must be used by this NAS only. Two machines writing to it destroy what is on it.')
+    p.locks.add('net')
+    p.secs = 15
+    p.ask('yes')
+    p.undo = 'Use "Disconnect network drive".'
+    p.after = 'It is listed under HDD/SSD now, and is connected again after every restart.'
+
+
+@op('net.disconnect', 'Network drives', 'disk', 'Ends the connection to a network drive. What is on it stays there.', 'Disconnect network drive')
+def _(e, q, p):
+    d = disk(e, q)
+    if not d.get('net'):
+        raise Fail('This drive sits in the NAS itself')
+    for x in [x for x in e['disks'] if x.get('net') and x['net']['iqn'] == d['net']['iqn']]:
+        if x['busy']:
+            p.block('%s is still in use by %s. Take it out of there first' % (x['bay'], ', '.join(x['busy'])))
+        p.locks.add('disk:' + x['serial'])
+    p.do(netdrive.disconnect(d), 'iscsiadm -m node -T %s --logout' % d['net']['iqn'], 'Write everything out, disconnect and forget')
+    p.locks.add('net')
+    p.ask('yes')
+
+
+@op('net.folder', 'Network drives', 'system', 'For a full volume: turns a network drive into a folder inside one of your shared folders. Move large, rarely used files there. Your own pool stays independent of the network.', 'Network drive as a folder',
+    [dict(name='drive', label='Network drive', type='choice', source='net_idle'), dict(name='share', label='Inside shared folder', type='choice', source='shares'), dict(name='folder', label='Folder name', type='text', default='more-room')])
+def _(e, q, p):
+    d, name = disk(e, q, 'drive'), str(q.get('folder', ''))
+    if not d.get('net') or d['busy'] or d['parts']:
+        raise Fail('Choose a network drive that is not in use and has no partitions')
+    if not d['net']['online']:
+        p.block('The network connection to this drive is lost')
+    if not re.match(r'^[A-Za-z0-9][\w-]{0,40}$', name):
+        p.block('Use letters, digits and dashes for the folder name')
+    share = os.path.realpath(q.get('share') or '/nowhere')
+    if share not in [x[0] for x in shares(e)]:
+        raise Fail('Choose a shared folder')
+    t, dev = os.path.join(share, name), '/dev/' + d['name']
+    if os.path.islink(t) or os.path.lexists(t) and (not os.path.isdir(t) or os.path.ismount(t) or os.listdir(t)):
+        p.block('%s exists already and is not empty' % t)
+    kind, _, lab_ = netdrive.label(dev)
+    if kind == 'ext4' and lab_.startswith('mdm-'):
+        p.facts.append('This drive was a folder of this app before. Its files are kept.')
+    else:
+        if kind:
+            p.warn('There is something on this drive (%s). It will be overwritten.' % kind)
+            p.ask('type', 'OVERWRITE')
+        p.cmd('mkfs.ext4', '-q', '-F', '-m', '0', '-E', 'nodiscard', '-L', ('mdm-' + name)[:16], dev, desc='Put a file system on it', timeout=3600)
+        p.secs = 15 + d['bytes'] / 20e9
+    p.cmd('mkdir', '-p', t, desc='Folder in the share')
+    p.cmd('chattr', '+i', t, desc='Lock the empty folder underneath, so nobody saves files into it while the network is down')
+
+    def mount(job):
+        m = dict(dir=t, net=d['serial'], uuid=netdrive.label(dev)[1])
+        if not m['uuid'] or not netdrive.attach(m):
+            run(['chattr', '-i', t], change=True, check=False)
+            raise Fail('The folder could not be attached')
+        os.chmod(t, 0o777)
+        save('mounts.json', [x for x in load('mounts.json', []) if x['dir'] != t] + [m])
+    p.do(mount, 'mount -o noatime,errors=remount-ro %s %s' % (dev, t), "Attach it, now and after every restart. The share's own permissions decide who gets in")
+    p.warn('When the network or the other machine is down, this folder is empty and nothing can be saved there. It comes back by itself.')
+    p.warn('Snapshots and Hyper Backup of the shared folder do not include it. What you move there has one copy only, unless the other machine is backed up.')
+    p.locks |= {'net', 'disk:' + d['serial']}
+    p.ask('yes')
+
+
+@op('net.folder_remove', 'Network drives', 'system', 'Takes a network folder out of the shared folder. The files stay on the network drive and can be attached again.', 'Detach network folder', [dict(name='dir', label='Folder', type='choice', source='net_folders')])
+def _(e, q, p):
+    m = next((x for x in load('mounts.json', []) if x['dir'] == q.get('dir') and 'net' in x), None)
+    if not m:
+        raise Fail('Choose a network folder')
+    if os.path.ismount(m['dir']):
+        p.cmd('umount', m['dir'], desc='Detach it (fails if files are open)')
+    p.cmd('chattr', '-i', m['dir'], desc='Unlock the folder underneath')
+
+    def forget(job):
+        save('mounts.json', [x for x in load('mounts.json', []) if x['dir'] != m['dir']])
+        try:
+            os.rmdir(m['dir'])
+        except OSError as err:
+            job.warn('The folder %s stays, because it could not be removed (%s). Look what is in it.' % (m['dir'], err.strerror))
+    p.do(forget, 'rmdir ' + m['dir'], 'Remove the empty folder')
+    p.locks.add('net')
+    p.ask('yes')
+
+
 def shares(e):
     r = []
     for v in e['volumes']:
         if v['mount'] and not v['ro']:
-            for n in sorted(os.listdir(v['mount'])):
+            try:
+                ns = sorted(os.listdir(v['mount']))
+            except OSError:                                           # a volume that gives errors must not take the menus with it
+                continue
+            for n in ns:
                 f = os.path.join(v['mount'], n)
                 if os.path.isdir(f) and not n.startswith(('@', '.', '#')) and n not in ('homes',) and not os.path.islink(f):
                     r.append([f, f])
@@ -1225,7 +1405,11 @@ def choices(e, source, q):
     if source == 'shares':
         return shares(e)
     if source == 'spaces':
-        return [[m['dir'], m['dir']] for m in load('mounts.json', [])]
+        return [[m['dir'], m['dir']] for m in load('mounts.json', []) if 'net' not in m]
+    if source == 'net_folders':
+        return [[m['dir'], m['dir']] for m in load('mounts.json', []) if 'net' in m]
+    if source == 'net_idle':
+        return [[d['serial'], '%s, %s, %s' % (d['bay'], d['model'], human(d['bytes']))] for d in e['disks'] if d.get('net') and not d['busy'] and not d['parts']]
     return []
 
 
@@ -1241,10 +1425,10 @@ def never(target):
     r = dict(array=[('SSD write journal', 'Logs each write on an SSD first, which closes the RAID 5/6 "write hole" after a power cut.', old((4, 10), 'A dependable write journal')),
                     ('Partial parity log', 'Closes the RAID 5 write hole without an extra SSD.', old((4, 12), 'The partial parity log')),
                     ('Checksums on every drive (dm-integrity)', 'Lets RAID find out which drive is wrong, not only that something is wrong.', 'DSM does not ship the dm-integrity module. Btrfs checksums on shared folders do part of this job. Plain Linux can do it; TrueNAS does it with ZFS')],
-             volume=[('Shrink an ext4 volume while in use', 'Ext4 can only shrink when it is not mounted.', 'No Linux system can do this online, and DSM has no way to unmount a volume for it. Btrfs volumes can shrink')],
+             volume=[('Grow a full pool with a network drive', 'LVM could simply add it to the pool.', 'It would work, until the network drops for a moment: then the whole volume stops, with everything on it. Use the network drive as a folder instead, under Wizards'), ('Shrink an ext4 volume while in use', 'Ext4 can only shrink when it is not mounted.', 'No Linux system can do this online, and DSM has no way to unmount a volume for it. Btrfs volumes can shrink')],
              cache=[('Shrink the cache', 'Give part of the SSDs back without starting again.', "Synology's cache has a fixed size. Remove it and create a smaller one in Storage Manager"),
                     ('LVM cache or bcache', 'The standard Linux caches, with more settings and live resizing.', "DSM ships only Synology's own version of flashcache. Plain Linux and Proxmox offer both")],
-             system=[('ZFS pools', 'Checksums, snapshots and RAID in one.', 'DSM has no ZFS. TrueNAS is built on it')]).get(target, [])
+             system=[('Network block device (NBD)', 'The simple Linux way to use a disk of another machine.', "DSM's kernel is built without it. iSCSI does the same job, and every Synology can lend a drive that way"), ('ZFS pools', 'Checksums, snapshots and RAID in one.', 'DSM has no ZFS. TrueNAS is built on it')]).get(target, [])
     return [dict(name='', label=a, group='Not on this NAS', tip=b, danger=False, params=[], reason=c, never=True) for a, b, c in r]
 
 
@@ -1265,9 +1449,10 @@ def catalog(e, target, name):
                 full[x['name']] = [y[0] for y in c][:4]
             elif 'source' in x and c:
                 full[x['name']] = c[0][0]
+        typed = [x for x in ps if x['type'] == 'text' and not x.get('default') and not x.get('optional')]
         needs = [x for x in ps if x['type'] == 'choice' and '' in [y[0] for y in x.get('choices', [])]]
         b = make(o['name'], full, e)[0].blocked
-        if b and not (needs and b == ['Choose at least one setting']) and not (len([x for x in ps if len(x.get('choices', [])) > 1 and 'source' in x]) and 'choose' not in b[0].lower() and o['name'] in ('disk.clone', 'array.replace', 'array.remove', 'disk.layout')):
+        if b and not (typed and b[0].startswith('Type ')) and not (needs and b == ['Choose at least one setting']) and not (len([x for x in ps if len(x.get('choices', [])) > 1 and 'source' in x]) and 'choose' not in b[0].lower() and o['name'] in ('disk.clone', 'array.replace', 'array.remove', 'disk.layout')):
             why = b[0]
         r.append(dict(name=o['name'], label=o['label'], group=o['group'], tip=o['tip'], danger=o['danger'], params=ps, reason=why))
     return r + never(target)

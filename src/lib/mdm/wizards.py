@@ -52,7 +52,7 @@ def _(e, pick):
 def _(e, pick):
     d = inv.find(e['disks'], pick, 'Drive')
     mine = [(a, m) for a in e['arrays'] for m in a['members'] if m['disk'] == d['name'] and a['role'] == 'data']
-    blank = [x for x in e['disks'] if not x['busy'] and x['serial'] != d['serial']]
+    blank = [x for x in e['disks'] if not x['busy'] and x['serial'] != d['serial'] and not x.get('net')]
     need = max([p['end'] for p in d['parts']] or [0]) * 512
     fit = [x for x in blank if x['bytes'] > need]
     new = next((x for x in fit if x['parts'] and not x['mark']), fit[0] if fit else None)
@@ -65,7 +65,7 @@ def _(e, pick):
         n = int(''.join(c for c in m['dev'].split('p')[-1] if c.isdigit()))
         t = next((x['dev'] for x in new['parts'] if x['n'] == n and not x['md']), None) if has else None
         r.append(step('Copy its part of %s' % a['name'], 'The old drive stays in the array until the copy is finished.', op='array.replace' if t else None, params=dict(array=a['name'], member=m['dev'], part=t) if t else {}, why='' if t else 'Needs the partitions first'))
-    r += [step('Take the old drive out', 'Ejects it so you can pull it.', op='disk.eject', params=dict(disk=d['serial']), why='Its arrays still use it' if mine else '')]
+    r += [step('Take the old drive out', 'Ends the connection to the other machine.' if d.get('net') else 'Ejects it so you can pull it.', op='net.disconnect' if d.get('net') else 'disk.eject', params=dict(disk=d['serial']), why='Its arrays still use it' if mine else '')]
     if not lab():
         r.append(step('Let DSM repair its own system partitions', 'Storage Manager may offer a repair for the system partition. Accept it.', manual=True))
     return r
@@ -182,6 +182,42 @@ def _(e, pick):
     free = next((x for x in g if int(x['vg_free']) > 5e9), None)
     return [step('Create the cache with a smaller size', "Storage Manager, SSD Cache, Create. At 'size' choose for example half. If DSM has used the whole SSDs already: remove the cache there and create it again. An existing cache can not shrink." if not free else '%s is free in %s.' % (human(int(free['vg_free'])), free['vg_name']), done=bool(free), manual=True),
             step('Turn the rest into a folder', 'It appears inside a shared folder you choose, protected by the same SSD mirror.', op='ssd.space' if free else None, params=dict(vg=free['vg_name'], gb=int(int(free['vg_free']) * .9 / 1e9)) if free else {}, why='' if free else 'No free room on the SSDs')]
+
+
+@wizard('lend', 'A drive died and there is no spare: borrow one over the network', 'Another NAS or server lends disk space that stands in for the missing drive, so your files are protected again tonight instead of next week. Slower, and meant to be temporary.', 'pool', 'net')
+def _(e, pick):
+    ar = pools(e).get(pick, [])
+    hurt = [a for a in ar if a['degraded']]
+    net = [d for d in e['disks'] if d.get('net')]
+    cand = [d for d in e['disks'] if not d.get('net') and any(m['disk'] == d['name'] for a in (hurt or ar) for m in a['members'])]
+    if not cand:
+        raise Fail('No data arrays in this pool')
+    tmpl = min(cand, key=lambda d: (-sum(any(m['disk'] == d['name'] for m in a['members']) for a in hurt), max(p['end'] for p in d['parts'])))
+    need = (max(p['end'] for p in tmpl['parts']) + 34) * 512
+    used = [d for d in net if any(m['disk'] == d['name'] for a in ar for m in a['members'])]
+    new = used[0] if used else next((d for d in net if not d['busy'] and d['bytes'] >= need), None)
+    has = bool(new and new['parts'] and not new['mark'])
+    r = [step('Is a drive missing?', ', '.join('%s is missing a drive' % a['name'] for a in hurt) + '.' if hurt else 'A network drive is standing in.' if used else 'All arrays are complete, so you do not need this now.', done=True),
+         step('Lend a drive on the other machine', 'It needs %s free. On a Synology: SAN Manager, LUN, Create, at least %d GB, with a new target. Set a CHAP password, and allow only this NAS.' % (human(need), need // (1 << 30) + 1), done=bool(new), manual=True),
+         step('Connect it', '%s is connected.' % new['model'] if new else 'With the name of that machine.', done=bool(new), op='net.connect'),
+         step('Give it the same partitions', 'Layout copied from %s.' % tmpl['bay'], done=has, op='disk.layout' if new else None, params=dict(disk=new['serial'], like=tmpl['serial']) if new else {}, why='' if new else 'Needs the network drive first')]
+    for a in hurt:
+        n = next((m['dev'].rsplit('p', 1)[-1] for m in a['members'] if m['disk'] == tmpl['name']), '')
+        t = next((p['dev'] for p in new['parts'] if str(p['n']) == n and not p['md']), None) if has else None
+        r.append(step('Put it into ' + a['name'], 'Everything that was on the missing drive is worked out again and sent over the network.', op='array.join' if t else None, params=dict(array=a['name'], part=t) if t else {}, why='' if t else 'Needs the partitions first'))
+    r.append(sync_step(e, [a['name'] for a in ar]))
+    r.append(step('When the real drive arrives', 'Put it in the empty bay and use "Replace a drive", with the network drive as the old one. You stay protected the whole time.', done=False, manual=True))
+    return r
+
+
+@wizard('room', 'Volume full: borrow room from another NAS', 'A network drive becomes a folder inside one of your shared folders. Move large, old files there and your volume can breathe. Your pool does not depend on the network.', None, 'net')
+def _(e, pick):
+    free = [d for d in e['disks'] if d.get('net') and not d['busy'] and not d['parts']]
+    have = ops.choices(e, 'net_folders', {})
+    return [step('Lend a drive on the other machine', 'On a Synology: SAN Manager, LUN, Create, with a new target. Set a CHAP password, and allow only this NAS.', done=bool(free or have), manual=True),
+            step('Connect it', '%s is connected.' % free[0]['model'] if free else 'With the name of that machine.', done=bool(free or have), op='net.connect'),
+            step('Turn it into a folder', 'In use: %s.' % ', '.join(x[0] for x in have) if have else 'Choose where it appears.', done=bool(have), op='net.folder' if free else None, params=dict(drive=free[0]['serial']) if free else {}, why='' if free else 'Needs the network drive first'),
+            step('Move files there', 'With File Station. Check the copy before you delete anything, and remember it has only one copy unless the other machine is backed up.', manual=True)]
 
 
 def listing():

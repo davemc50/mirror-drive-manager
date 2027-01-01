@@ -10,6 +10,10 @@ You may be asked to look after storage with this tool. The data on it is often t
 6. **After a removed array: restart before anything else.** `status` shows `restart` until that has happened.
 7. **Report honestly**: `state`, `error`, `warnings`, and `unreadable` for copies. "Done with a warning" isn't "done".
 
+Network drives (`net.connect`, devices named `iscsiN`): temporary help only. Don't put the CHAP password in a file or in your notes, and remember that a password given on the command line stays in the shell history. If `health` is `critical` with "the network connection is lost", fix the network; don't remove the drive, it rejoins by itself.
+
+Want to practise? `python3 tools/sandbox.py` in the source gives you a NAS that isn't real.
+
 Things that surprise people:
 
 - A finished job isn't proof of health. `array.check` followed by `mismatches: 0` is.

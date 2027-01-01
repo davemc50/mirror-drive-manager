@@ -6,7 +6,7 @@ Your Synology keeps its data on Linux *mirror drives* (md), the same open-source
 
 ![Drives, arrays, pool and volume in one picture](docs/img/overview.png)
 
-> **Status: 0.9, a preview.** Tested on a DS920+ with DSM 7.4.1. The SSD features have only been tested on virtual drives. Have a backup before you change arrays. No tool replaces one.
+> **Status: 0.10, a preview.** Tested on a DS920+ with DSM 7.4.1. The SSD features have only been tested on virtual drives, and network drives only within one NAS so far. Have a backup before you change arrays. No tool replaces one.
 
 ## What you get
 
@@ -18,6 +18,8 @@ Your Synology keeps its data on Linux *mirror drives* (md), the same open-source
 | **Survive two failures** | *SHR-1 to SHR-2, the fast way*: keeps your data where it is and only writes the second parity to the new drive. Hours, not days. |
 | **Replace a drive without risk** | Copies old to new while both are in the NAS. Your protection never drops. |
 | **Bring back a drive that dropped out** | Switches its bay off and on by software, then copies only what changed. Minutes instead of a day. |
+| **Survive the wait for a new drive** | A drive died on Friday and the shop opens on Monday? Borrow disk space from another NAS over the network. It stands in for the missing drive until the real one arrives. |
+| **Get out of a full volume** | The same borrowed space can appear as a folder inside a shared folder, so you can move old files there. |
 | **Sell or return a drive** | Wipe it, check it, and leave a marker with the date and the number of bytes. Or turn a spare NAS into a wiping station. |
 | **Save a failing drive** | Bit-for-bit copy that retries bad spots, skips what is lost, and lists exactly where. |
 | **Get more speed** | Measure, change one setting, measure again. A and B run in turns, and it only names a winner when the difference is real. |
@@ -53,6 +55,21 @@ After an update, run that same task again. To remove everything, uninstall the p
 4. **Wizards.** Pick what you want to do. You can stop at any point, even restart the NAS: the wizard looks at the drives, not at its memory, and shows the step you are at.
 
 ![A wizard](docs/img/wizard.png)
+
+## Borrowing a drive from another NAS
+
+Any Synology can lend disk space to another one (in its SAN Manager: create a LUN and a target, with a CHAP password). This app connects to it and treats it as a drive in a bay. Two wizards use that:
+
+- ***A drive died and there is no spare***: the network drive takes the missing place in your array, so a second failure no longer means losing everything.
+- ***Volume full***: the network drive becomes a folder in a shared folder.
+
+What to expect:
+
+- **It is slower.** Writing goes at network speed. It is meant for days, not years.
+- **If the network drops, nothing is lost.** Writing pauses for about 25 seconds, then the array carries on without the borrowed drive. When the network is back, it rejoins by itself and copies only what changed.
+- **It survives a restart.** The NAS starts without it, then connects it again.
+- **Some things are refused, on purpose:** DSM's own system on a network drive, a pool that can't live without it, or more network drives than the array could lose at once.
+- **Both machines need to stay on**, and the folder has only one copy unless the other machine is backed up.
 
 ## Questions
 
@@ -93,6 +110,7 @@ What it does under the hood:
 | Merge | Drop the empty array from LVM, join partition *n+1* to *n* in the GPT, tell the kernel with `BLKPG`, then `mdadm --grow --size=max` and `pvresize`. The start sector never moves. The old tables are saved. |
 | Free the tail | Finds the last Btrfs extent (`btrfs-debug-tree -t 4`), shrinks, and looks again. If data has appeared beyond the new end, it goes back. |
 | Clean DSM's register | DSM keeps a list of arrays in `space_table`. Arrays removed by hand stay there and block later repairs. |
+| Network drive | DSM has an iSCSI initiator but no window for it. The session time-out goes from 120 to 15 seconds, the array always gets a bitmap, mirrors get `--write-mostly`, and only `--re-add` ever happens by itself. There is no NBD in DSM's kernel. |
 | Zero-fill marker | A GPT with one partition named `zerofilled`, plus a line of text in the boot area: `head -c 440 /dev/sataX \| strings`. The name shows in `parted`, `gdisk` and `fdisk -x`; plain `fdisk -l` shows only a Linux partition. |
 
 Good to know:
@@ -117,6 +135,7 @@ If you are an AI working on someone's NAS, please read [docs/AI.md](docs/AI.md) 
 src/lib/mdm/inventory.py  reads drives, arrays, LVM, volumes, cache
 src/lib/mdm/ops.py        every action, as a plan: checks, warnings, steps, estimate, confirmation
 src/lib/mdm/wizards.py    guided jobs, worked out from the live state each time
+src/lib/mdm/netdrive.py   iSCSI drives: connect, reconnect, rejoin
 src/lib/mdm/media.py      wipe, copy, erase, speed tests
 src/lib/mdm/gpt.py        partition tables
 src/lib/mdm/dsmreg.py     DSM's own array register
@@ -141,10 +160,20 @@ def _(e, q, p):
 
 The menu, the form, the time estimate, the log and the command line follow by themselves.
 
-**Test.** Never on a NAS you need.
+**Try it without a Synology.** `python3 tools/sandbox.py` runs the real interface and the real engine on a NAS that exists only in memory. Open http://localhost:8098/, kill a drive, and see what the wizards suggest. There are eight machines to choose from, one of them full of oddities.
+
+**Test.** There are three layers, because each finds what the others can't:
+
+| Layer | What is real | What it is for |
+| --- | --- | --- |
+| Simulated NAS | The engine | Every action, broken at every step: the command fails, each drive in turn dies, the power goes. Hundreds of runs in seconds. One failure from a healthy start must never lose data. |
+| Virtual drives | Engine, kernel, md, LVM, file systems | Drives that die during a conversion, crashes, foreign labels, damaged partition tables, a full system disk, a network that freezes and comes back |
+| Real drives | Everything | Power cycles, SMART, full wipes, rebuilds |
+
+The last two only on a NAS you don't need.
 
 ```
-python3 tests/test_unit.py                                  # anywhere, no root
+python3 tests/test_unit.py && python3 tests/test_sim.py     # anywhere, no root
 tools/push-test.sh root@nas && tools/run-lab.sh root@nas    # real md, LVM and Btrfs on virtual drives
 tools/deploy-test.sh root@nas                               # build, install, enable
 DSM_URL=… DSM_USER=… DSM_PASSWORD=… NAS_SSH=root@nas python3 tests/test_ui.py

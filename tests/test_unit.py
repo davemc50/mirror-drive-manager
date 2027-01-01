@@ -64,7 +64,7 @@ class Actions(unittest.TestCase):
             self.assertGreater(len(o['tip']), 30, o['name'])
             self.assertIn(o['target'], ('disk', 'array', 'volume', 'cache', 'system'))
             for p in o['params']:
-                self.assertTrue(p['label'] and p['type'] in ('choice', 'bool', 'text', 'number', 'multi'), o['name'])
+                self.assertTrue(p['label'] and p['type'] in ('choice', 'bool', 'text', 'number', 'multi', 'password'), o['name'])
 
     def test_empty_machine_is_refused_politely(self):
         e = dict(disks=[], arrays=[], volumes=[], caches=[], lvm=dict(pvs=[], vgs=[], lvs=[]), system=dict(boot='x', sync_min=1, sync_max=2, mem_free=1e9), lab=False)

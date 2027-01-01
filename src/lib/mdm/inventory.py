@@ -4,7 +4,7 @@ import glob, json, os, re, threading, time
 from . import gpt
 from .util import Fail, lab, load, out, rd, rdi, run
 
-DISK = re.compile(r'^(sata\d+|sas\d+|sd[a-z]+|nvme\d+n\d+)$')
+DISK = re.compile(r'^(sata\d+|sas\d+|sd[a-z]+|nvme\d+n\d+|iscsi\d+)$')
 _cache, _lock = {}, threading.RLock()
 LEVELS = {'raid0': 'RAID 0', 'raid1': 'RAID 1', 'raid5': 'RAID 5', 'raid6': 'RAID 6', 'raid10': 'RAID 10', 'linear': 'JBOD', 'raidF1': 'RAID F1'}
 
@@ -27,13 +27,18 @@ def forget():
 def disk_names():
     names = sorted(os.listdir('/sys/block'), key=lambda s: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', s)])
     if lab():
-        return [n for n in names if n.startswith('loop') and 'mdmlab' in rd('/sys/block/%s/loop/backing_file' % n) or n.startswith('dm-') and rd('/sys/block/%s/dm/name' % n).startswith('mdmlab')]
+        return [n for n in names if n.startswith('loop') and 'mdmlab' in rd('/sys/block/%s/loop/backing_file' % n) or n.startswith('dm-') and rd('/sys/block/%s/dm/name' % n).startswith('mdmlab') or labnet(n)]
     return [n for n in names if DISK.match(n)]
+
+
+def labnet(name):
+    from . import netdrive
+    return 'mdmlab' in (netdrive.info(name) or {}).get('iqn', '')
 
 
 def owner(dev):
     """Disk name for a partition or disk name."""
-    m = re.match(r'^((?:sata|sas|loop|dm-)\d+|nvme\d+n\d+)(?:p\d+)?$', dev) or re.match(r'^(sd[a-z]+)\d*$', dev)
+    m = re.match(r'^((?:sata|sas|loop|dm-|iscsi)\d+|nvme\d+n\d+)(?:p\d+)?$', dev) or re.match(r'^(sd[a-z]+)\d*$', dev)
     return m.group(1) if m else ''
 
 
@@ -52,6 +57,12 @@ def mounts():
 
 
 def table(name, secs):
+    from . import netdrive
+    n = netdrive.info(name)
+    if n and not n['online']:                                  # reading would hang until the time-out
+        c = _cache.get('pt:' + name)
+        return c[2] if c else dict(kind='none', names={}, mark='')
+
     def read():
         r = dict(kind='none', names={}, mark='')
         try:
@@ -69,11 +80,24 @@ def table(name, secs):
         except (OSError, Fail) as e:
             r['error'] = str(e)
         return r
-    key = (secs, rd('/sys/block/%s/device/syno_disk_serial' % name), tuple(sorted(glob.glob('/sys/block/%s/%s*' % (name, name)))))
+    key = (secs, rd('/sys/block/%s/device/syno_disk_serial' % name) or netdrive.serial(name), tuple(sorted(glob.glob('/sys/block/%s/%s*' % (name, name)))))
     return cached('pt:' + name, key, 1e9, read)                # no expiry: a timed re-read would keep drives from sleeping
 
 
+def identify(ds):
+    """Every drive needs a name of its own. Some report no serial number, and some cheap ones all report the same."""
+    n = {}
+    for d in ds:
+        n[d['serial']] = n.get(d['serial'], 0) + 1
+    for d in ds:
+        d['unsure'] = '' if d['serial'] and n[d['serial']] == 1 else 'it reports the same serial number as another drive' if d['serial'] else 'it reports no serial number'
+        if d['unsure']:
+            d['serial'] = '%s@%s' % (d['serial'] or 'no-serial', d['name'])
+    return ds
+
+
 def disks(md):
+    from . import netdrive
     r, mt = [], mounts()
     swaps = [os.path.realpath(l.split()[0]) for l in rd('/proc/swaps').splitlines()[1:]]
     member = {m['dev']: (a, m) for a in md for m in a['members']}
@@ -97,6 +121,9 @@ def disks(md):
             x.update(serial='LAB-' + f.split('.')[0].upper(), model='Virtual drive', bay='Lab ' + n[4:], kind='HDD')
         else:
             x['bay'] = bay if not bay.isdigit() else 'Drive ' + bay
+        net = netdrive.info(n)
+        if net:
+            x.update(net=net, kind='Network', bay='Network ' + n[5:], serial=netdrive.serial(n), host='', model='Network drive on ' + (net['host'] or '?'), lab=lab(), temp=None)
         x['bay'] = x['bay'] or n
         flags = {k: rd(d + k) for k in ('smart', 'unc_status', 'reset_fail_status', 'timeout_status', 'predict_status', 'compatibility') if rd(d + k)}
         x['flags'] = flags
@@ -104,6 +131,8 @@ def disks(md):
         x['health'] = 'warning' if bad else 'normal'
         x['health_why'] = '; '.join({'smart': 'SMART reports a problem', 'unc_status': 'unreadable sectors were seen', 'reset_fail_status': 'the drive failed to answer a reset (DSM keeps this record even after the drive recovers)',
                                      'timeout_status': 'the drive timed out', 'predict_status': 'DSM predicts a failure'}[k] for k in bad)
+        if net and not net['online']:
+            x['health'], x['health_why'] = 'critical', 'the network connection to %s is lost' % (net['host'] or 'the other side')
         ps = []
         for p in glob.glob(s + n + '*'):
             pn = os.path.basename(p)
@@ -135,6 +164,7 @@ def disks(md):
         x['busy'] += [h for h in os.listdir(s + 'holders')]
         x['role'] = 'In use' if x['busy'] else 'Zero-filled' if x['mark'] else 'Blank' if not ps else 'Not in use'
         r.append(x)
+    identify(r)
     r.sort(key=lambda x: [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', x['bay'])])
     return r
 
@@ -165,7 +195,7 @@ def arrays():
             sl = rd(d + '/slot')
             ms.append(dict(dev=dev, disk=owner(dev), slot=int(sl) if sl.isdigit() else None, state=rd(d + '/state'), errors=rdi(d + '/errors')))
         ms.sort(key=lambda m: (m['slot'] is None, m['slot'] or 0, m['dev']))
-        islab = any(m['dev'].startswith('loop') for m in ms)
+        islab = any(m['dev'].startswith('loop') or labnet(m['disk']) for m in ms)
         if islab != lab() and (islab or lab()):
             continue
         lv, meta = rd(y + 'level'), rd(y + 'metadata_version')

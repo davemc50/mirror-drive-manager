@@ -1,6 +1,6 @@
 """The root service: runs jobs, remembers drives, and answers requests on a local socket (one JSON line each way)."""
 import json, os, pwd, re, signal, socket, socketserver, struct, sys, threading, time, traceback, uuid
-from . import __version__, inventory as inv, media, ops, wizards
+from . import __version__, inventory as inv, media, netdrive, ops, wizards
 from .util import SOCK, STATE, Fail, append, human, lab, load, now, out, reads, run, save, set_job, spath, tail, write_sys
 
 JOBS, LOCK = {}, threading.RLock()
@@ -15,7 +15,7 @@ class Job:
     KEYS = ('id', 'op', 'title', 'params', 'user', 'state', 'step', 'steps', 'pct', 'text', 'left', 'result', 'warnings', 'error', 'start', 'end', 'estimate', 'mark', 'after', 'target', 'when')
 
     def __init__(self, plan, user):
-        self.id, self.op, self.title, self.params, self.user = uuid.uuid4().hex[:8], plan.op, plan.title, plan.params, user
+        self.id, self.op, self.title, self.params, self.user = uuid.uuid4().hex[:8], plan.op, plan.title, ops.masked(plan.params), user
         self.state, self.step, self.steps, self.pct, self.text, self.left = 'running', 0, [dict(show=s['show'], desc=s['desc'], state='waiting') for s in plan.steps], 0, 'Starting', plan.secs
         self.when = now()
         self.result, self.warnings, self.error, self.start, self.end, self.estimate, self.mark, self.after = {}, [], '', time.time(), 0, plan.secs, 0, plan.after
@@ -121,6 +121,11 @@ def start(q, user):
             both = plan.locks & j.plan.locks
             if both:
                 raise Fail('"%s" is still running and uses the same %s. Wait for it, or stop it under Activity' % (j.title, 'arrays' if 'arrays' in both else 'drive'))
+        try:
+            append('commands.jsonl', dict(t=now(), job='', user=user, cmd='# start: ' + plan.title, rc=0, out='', secs=0, note=''))
+            store()
+        except OSError as err:                                        # without a log and a job list nothing could be explained or continued
+            raise Fail("Nothing was done: the log can not be written (%s). Is DSM's system partition full?" % err.strerror)
         j = Job(plan, user)
         JOBS[j.id] = j
         threading.Thread(target=j.run, daemon=True, name='job-' + j.id).start()
@@ -147,7 +152,7 @@ def track(e):
         h, ch, here = load('drives.json', {}), False, {}
         for d in e['disks']:
             s = d['serial']
-            if not s:
+            if d['unsure']:
                 continue
             here[s] = d['bay']
             r = h.get(s)
@@ -194,6 +199,8 @@ def station(e, new):
         if x in s.get('known', []):
             continue
         d = inv.find(e['disks'], x, 'Drive')
+        if d.get('net'):
+            continue                                                # somebody else's disk: never by itself
         if d['busy'] or any(ops.examine(p['dev'])['uuid'] in known - {''} for p in d['parts'] if p['sectors'] > 2):
             remember(x, 'Wipe station: skipped, it belongs to an array on this NAS')
             continue
@@ -231,6 +238,10 @@ def orphaned(since):
     return since
 
 
+def array_uuid(a):
+    return inv.cached('uuid:' + a['name'], tuple(m['dev'] for m in a['members']), 1e9, lambda: ops.uuid_of(a))
+
+
 def watcher():
     first, gone = True, 0
     while True:
@@ -240,6 +251,8 @@ def watcher():
             new = track(e)
             station(e, [] if first else new)
             first = False
+            netdrive.keep(e, any('arrays' in j.plan.locks or 'net' in j.plan.locks for j in running()), array_uuid, ops.examine, remember)
+            netdrive.folders()
         except Exception:
             append('errors.jsonl', dict(t=now(), job='watcher', trace=traceback.format_exc()))
         time.sleep(3 if lab() else 15)
@@ -252,8 +265,8 @@ KNOWN = {1: 'Read errors the drive corrected itself. Large numbers are normal on
 
 def smart(e, name):
     d = inv.find(e['disks'], name, 'Drive')
-    if d['lab']:
-        raise Fail('Virtual drives have no SMART')
+    if d['lab'] or d.get('net'):
+        raise Fail('The health of a network drive is known only to the machine that lends it' if d.get('net') else 'Virtual drives have no SMART')
     t = out('smartctl', *(inv.sat(d) + ['-x', '/dev/' + d['name']]), timeout=60)
     if not re.search(r'SMART (overall-health|Health Status)', t):               # SAS behind an sd name, for instance
         t = out('smartctl', '-x', '/dev/' + d['name'], timeout=60) or t
@@ -422,6 +435,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
 def remount():
     for m in load('mounts.json', []):
+        if 'net' in m:
+            continue                                                # the watcher attaches these once the network is there
         if not os.path.ismount(m['dir']):
             vg = m['dev'].split('/')[2]
             run(['lvm', 'vgchange', '-ay', vg], change=True, check=False)

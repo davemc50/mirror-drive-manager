@@ -314,6 +314,284 @@ def t_station():
     intact('at the end')
 
 
+# ---------------------------------------------------------------- network drives
+IQN = 'iqn.2000-01.com.example:mdmlab-'
+
+
+def web(api, method, **q):
+    o = sh('synowebapi --exec api=SYNO.Core.ISCSI.%s version=1 method=%s %s 2>/dev/null' % (api, method, ' '.join("%s='%s'" % (k, json.dumps(v)) for k, v in q.items())), False)
+    r = json.loads(o[o.index('{'):])
+    if not r.get('success'):
+        raise AssertionError('%s %s: %s' % (api, method, r))
+    return r.get('data', {})
+
+
+class Net:
+    """A LUN of this NAS, reached through a relay, so the 'network' can be frozen and healed."""
+    def __init__(self, name, mb, port, user='', password=''):
+        self.name, self.port, self.iqn = 'mdmlab-' + name, port, IQN + name
+        self.gone()
+        u = web('LUN', 'create', name=self.name, location='/volume1', size=mb << 20, type='THIN')['uuid']
+        t = web('Target', 'create', name=self.name, iqn=self.iqn, auth_type=1 if user else 0, user=user, password=password, max_sessions=1)['target_id']
+        web('LUN', 'map_target', uuid=u, target_ids=[str(t)])
+        ip = re.search(r'src ([0-9.]+)', sh('ip -4 route get 1.1.1.1')).group(1)
+        self.relay = subprocess.Popen([sys.executable, HERE + '/tests/relay.py', str(port), ip, '3260'], stdin=subprocess.DEVNULL)
+        time.sleep(1.5)
+
+    def freeze(self):
+        self.relay.send_signal(signal.SIGSTOP)
+
+    def heal(self):
+        self.relay.send_signal(signal.SIGCONT)
+
+    def gone(self):
+        sh('iscsiadm -m node -T %s --logout; iscsiadm -m node -T %s -o delete' % (self.iqn, self.iqn), False)
+        for x in web('Target', 'list').get('targets', []):
+            if x['name'] == self.name:
+                web('Target', 'delete', target_id=str(x['target_id']))
+        for x in web('LUN', 'list').get('luns', []):
+            if x['name'] == self.name:
+                web('LUN', 'delete', uuid=x['uuid'])
+
+    def close(self):
+        self.heal()
+        self.relay.terminate()
+        self.relay.wait()
+        self.gone()
+
+
+def netdrives():
+    return [d for d in ask('state')['disks'] if d.get('net')]
+
+
+def until(what, secs, text):
+    t = time.time()
+    while time.time() - t < secs:
+        try:
+            if what():
+                return ok(True, '%s (%d s)' % (text, time.time() - t))
+        except (KeyError, IndexError, StopIteration):
+            pass
+        time.sleep(1)
+    return ok(False, '%s: not within %d s' % (text, secs))
+
+
+def t_net():
+    """A drive dies, a network drive stands in, the network fails, the NAS restarts, the real drive arrives."""
+    n = Net('a', 1500, 13260, 'labuser', 'labsecret12345')
+    try:
+        lab('shr')
+        ok('name or address' in plan('net.connect')['blocked'][0], 'an empty form says what to fill in')
+        ok('does not answer' in plan('net.connect', host='127.0.0.1', port=13999)['blocked'][0], 'a machine that does not answer is named as the problem')
+        j = do('net.connect', 'failed', host='127.0.0.1', port=13260, iqn=n.iqn, user='labuser', password='wrongsecret123')
+        ok('login' in j['error'] and not sh('iscsiadm -m node 2>/dev/null | grep mdmlab', False), 'a wrong password is explained and leaves nothing behind: ' + j['error'][:60])
+        do('net.connect', host='127.0.0.1', port=13260, iqn=n.iqn, user='labuser', password='labsecret12345')
+        ok('labsecret' not in sh('cat %s/*.json*' % ST), 'the password is in no log, job or record')
+        d = netdrives()[0]
+        S = d['serial']
+        ok(d['kind'] == 'Network' and S and d['net']['online'], 'it is listed as a network drive, serial ' + S)
+        m = next(m for m in arrays()['md20']['members'] if m['disk'] == drives()['LAB-C']['name'])['dev']
+        do('array.remove', array='md20', member=m)
+        do('disk.zerofill', disk='LAB-C', verify='none')
+        w = ask('wizard', name='lend', pick='vglab')
+        ok([s['op'] for s in w['steps'] if s['next']] == ['disk.layout'], 'the wizard sees the missing drive and the network drive')
+        s = next(s for s in w['steps'] if s['next'])
+        do(s['op'], **s['params'])
+        s = next(s for s in ask('wizard', name='lend', pick='vglab')['steps'] if s['next'])
+        j = do(s['op'], **s['params'])
+        ok(arrays()['md20']['degraded'] == 0 and arrays()['md20']['bitmap'], 'the array is complete again, with a change list')
+        part = s['params']['part']
+        intact('with a network drive in the array')
+        do('net.disconnect', 'blocked', disk=S)
+        do('disk.repower', 'blocked', disk=S)
+        t = time.time()
+        n.freeze()
+        sh('%s > %s/during; sync' % (noise(30), M))
+        ok(time.time() - t < 60, 'writing went on after %d s without the network' % (time.time() - t))
+        ok(arrays()['md20']['degraded'] == 1, 'the array runs without it')
+        t = time.time()
+        ask('state')
+        ok(time.time() - t < 20, 'the app still answers while the network is down (%.1f s)' % (time.time() - t))
+        sh('cd %s && sha256sum f* during > %s/lab.sha256' % (M, ST))
+        n.heal()
+        until(lambda: arrays()['md20']['degraded'] == 0 and arrays()['md20']['action'] == 'idle', 90, 'it came back and caught up by itself')
+        intact('after the outage')
+        do('array.check', array='md20')
+        ok(arrays()['md20']['mismatches'] == 0, 'parity agrees everywhere')
+        # a restart: the service is gone, the session too, the array runs without the drive
+        down(signal.SIGKILL)
+        sh('mdadm /dev/md20 --fail /dev/%s --remove /dev/%s; iscsiadm -m node -T %s --logout' % (part, part, n.iqn), False)
+        sh('%s > %s/during2; sync; cd %s && sha256sum f* during* > %s/lab.sha256' % (noise(10), M, M, ST))
+        up()
+        until(lambda: netdrives()[0]['net']['online'] and arrays()['md20']['degraded'] == 0 and arrays()['md20']['action'] == 'idle', 90, 'after a restart it was connected and rejoined')
+        intact('after the restart')
+        part = next(m for m in arrays()['md20']['members'] if m['disk'].startswith('iscsi'))['dev']
+        # taken out on purpose: must stay out
+        do('array.remove', array='md20', member=part)
+        time.sleep(8)
+        ok(arrays()['md20']['degraded'] == 1, 'a drive that was taken out on purpose stays out')
+        do('array.join', array='md20', part=part)
+        # the real drive arrives
+        do('disk.layout', disk='LAB-C', like='LAB-D')
+        new = next(p['dev'] for p in drives()['LAB-C']['parts'])
+        do('array.replace', array='md20', member=part, part=new)
+        ok(arrays()['md20']['degraded'] == 0 and not any(m['disk'].startswith('iscsi') for m in arrays()['md20']['members']), 'the real drive took over without a gap')
+        do('net.disconnect', disk=S)
+        ok(not netdrives() and not os.path.exists('/etc/iscsi/nodes/' + n.iqn), 'nothing of the network drive is left')
+        intact('at the end')
+    finally:
+        sh('bash %s/tests/lab.sh down' % HERE, False)
+        n.close()
+
+
+def t_netfolder():
+    n = Net('b', 600, 13261 + 9)
+    try:
+        lab('shr')
+        do('net.connect', host='127.0.0.1', port=13270)
+        ok(netdrives(), 'the target was looked up without typing its IQN')
+        S = netdrives()[0]['serial']
+        do('net.folder', drive=S, share=M, folder='more')
+        ok(os.path.ismount(M + '/more'), 'the network drive is a folder in the share')
+        sh('%s > %s/more/x; sync; cd %s/more && sha256sum x > %s/x.sha' % (noise(50), M, M, ST))
+        do('net.disconnect', 'blocked', disk=S)
+        n.freeze()
+        sh('timeout 50 sh -c "%s > %s/more/y; sync"' % (noise(20).replace('"', '\\"').replace('$', '\\$'), M), False)
+        sh('echo fine > %s/still-writable' % M)
+        ok(True, 'the volume itself is not affected by the outage')
+        sh('umount -l %s/more' % M, False)
+        ok(sh('touch %s/more/lost 2>/dev/null && echo yes' % M, False) != 'yes', 'nothing can be saved into the empty folder during the outage')
+        n.heal()
+        until(lambda: sh('touch %s/more/z && echo yes' % M, False) == 'yes' and os.path.ismount(M + '/more'), 90, 'the folder came back by itself')
+        ok('OK' in sh('cd %s/more && sha256sum -c %s/x.sha' % (M, ST), False), 'its files are intact')
+        do('net.folder_remove', dir=M + '/more')
+        ok(not os.path.exists(M + '/more'), 'the folder is gone from the share')
+        p = plan('net.folder', drive=S, share=M, folder='again')
+        ok(p['confirm'] == 'yes' and 'kept' in str(p['facts']), 'the app recognises its own drive and keeps the files')
+        do('net.folder', drive=S, share=M, folder='again')
+        ok('OK' in sh('cd %s/again && sha256sum -c %s/x.sha' % (M, ST), False), 'and they are all there')
+        do('net.folder_remove', dir=M + '/again')
+        do('net.disconnect', disk=S)
+        intact('at the end')
+    finally:
+        sh('umount -l %s/more %s/again; bash %s/tests/lab.sh down' % (M, M, HERE), False)
+        n.close()
+
+
+# ---------------------------------------------------------------- things going wrong
+def slow(n, kb=15000):
+    sh('echo %d > /sys/block/%s/md/sync_speed_max' % (kb, n))
+
+
+def hurry(n):
+    sh('echo system > /sys/block/%s/md/sync_speed_max' % n, False)
+
+
+def finish(j):
+    while j['state'] == 'running':
+        time.sleep(.5)
+        j = ask('job', id=j['id'])
+    return j
+
+
+def five():
+    """RAID 5 on A, B, C with files; D has the same partitions and is free."""
+    lab('blank4')
+    do('array.create', level='5', drives=['LAB-A', 'LAB-B', 'LAB-C'])
+    n = list(arrays())[0]
+    while arrays()[n]['action'] != 'idle':
+        time.sleep(.5)
+    sh('mkfs.ext4 -q -F /dev/%s; mount /dev/%s %s; %s > %s/f1; cd %s; sha256sum f1 > %s/lab.sha256' % (n, n, M, noise(60), M, M, ST))
+    do('disk.layout', disk='LAB-D', like='LAB-A')
+    return n, drives()['LAB-D']['parts'][0]['dev']
+
+
+def t_fault_convert():
+    """The new drive dies half-way through RAID 5 to RAID 6, then an old one dies too."""
+    n, d = five()
+    slow(n)
+    j = do('array.to_raid6', wait=False, array=n, part=d)
+    until(lambda: arrays()[n]['level'] == 'raid6' and arrays()[n]['progress'], 20, 'the conversion is running')
+    time.sleep(2)
+    sh('mdadm /dev/%s --fail /dev/%s' % (n, d))
+    j = finish(j)
+    ok(j['state'] == 'failed' and 'missing a drive' in j['error'], 'the job reports it: ' + j['error'][:90])
+    intact('after the new drive died')
+    a = arrays()[n]
+    ok(a['can_lose'] == 1 and a['health'] != 'normal', 'the app shows one more drive may fail, and that something is wrong')
+    hurry(n)
+    do('array.remove', array=n, member=d)
+    do('array.join', array=n, part=d)
+    ok(arrays()[n]['can_lose'] == 2, 'the same drive can be put back and the conversion completes')
+    sh('mdadm /dev/%s --fail /dev/%s' % (n, arrays()[n]['members'][0]['dev']))
+    sh('mdadm /dev/%s --fail /dev/%s' % (n, next(m['dev'] for m in arrays()[n]['members'] if 'faulty' not in m['state'])))
+    intact('with two drives dead')
+    left = next(m['dev'] for m in arrays()[n]['members'] if 'faulty' not in m['state'])
+    do('array.remove', 'blocked', array=n, member=left)
+    do('disk.release', 'blocked', disk=next(s for s, x in drives().items() if x['name'] == left.rsplit('p', 1)[0]))
+    do('array.check', 'blocked', array=n)
+
+
+def t_fault_replace():
+    """The old drive dies during a protected replace; then the service is killed during another one."""
+    n, d = five()
+    a = drives()['LAB-A']['parts'][0]['dev']
+    slow(n)
+    j = do('array.replace', wait=False, array=n, member=a, part=d)
+    until(lambda: arrays()[n]['progress'], 20, 'the copy is running')
+    sh('mdadm /dev/%s --fail /dev/%s' % (n, a))
+    time.sleep(1)
+    hurry(n)
+    j = finish(j)
+    until(lambda: arrays()[n]['degraded'] == 0 and arrays()[n]['action'] == 'idle', 60, 'the new drive is complete all the same')
+    print('   the job said: %s %s' % (j['state'], j['error'][:120]))
+    intact('after the old drive died during the copy')
+    if any(m['dev'] == a for m in arrays()[n]['members']):
+        do('array.remove', array=n, member=a)
+    b = drives()['LAB-B']['parts'][0]['dev']
+    do('array.clear_label', disk='LAB-A')
+    slow(n)
+    j = do('array.replace', wait=False, array=n, member=b, part=a)
+    until(lambda: arrays()[n]['progress'], 20, 'the second copy is running')
+    down(signal.SIGKILL)
+    up()
+    ok(ask('job', id=j['id'])['state'] == 'interrupted', 'after a crash the job is marked as interrupted')
+    hurry(n)
+    until(lambda: arrays()[n]['action'] == 'idle' and arrays()[n]['degraded'] == 0, 60, 'md finished the copy without us')
+    if any(m['dev'] == b for m in arrays()[n]['members']):
+        do('array.remove', array=n, member=b)
+    ok([m['dev'] for m in arrays()[n]['members']].count(b) == 0 and arrays()[n]['degraded'] == 0, 'the old drive can be taken out afterwards')
+    intact('at the end')
+
+
+def t_fault_config():
+    """Foreign labels, broken tables, wrong sizes, a full system disk."""
+    n, d = five()
+    sh('echo y | mdadm --create /dev/md119 --run -e1.2 -l1 -n2 --assume-clean /dev/%s missing; mdadm --stop /dev/md119' % d)
+    sh('mdadm /dev/%s --fail /dev/%s --remove /dev/%s' % (n, drives()['LAB-C']['parts'][0]['dev'], drives()['LAB-C']['parts'][0]['dev']))
+    p = plan('array.join', array=n, part=d)
+    ok(p['confirm'] == 'type' and p['word'] == 'OVERWRITE', 'a drive that belonged to another array needs a typed word')
+    do('array.join', array=n, part=d)
+    do('array.join', 'blocked', array=n, part='sata1p1')
+    c = drives()['LAB-C']
+    sh('dd if=/dev/zero of=/dev/%s bs=512 seek=1 count=33 conv=notrunc 2>/dev/null; sync' % c['name'])
+    time.sleep(1)
+    sh('blockdev --rereadpt /dev/%s' % c['name'], False)
+    x = drives().get('LAB-C')
+    ok(x is not None, 'a drive with a damaged partition table is still listed')
+    do('disk.zerofill', disk='LAB-C', verify='none')
+    ok(drives()['LAB-C']['mark'], 'and can be wiped')
+    # the system disk runs full: nothing may start that could not be recorded
+    sh('mkdir -p /run/mdmtest-keep; cp -a %s/. /run/mdmtest-keep/; mount -t tmpfs -o size=256k tmpfs %s; cp -a /run/mdmtest-keep/. %s/; cat /dev/zero > %s/full; true' % (ST, ST, ST, ST), False)
+    try:
+        q = plan('disk.zerofill', disk='LAB-C')
+        r = ask('run', op='disk.zerofill', params=dict(disk='LAB-C'), fingerprint=q.get('fingerprint'), confirm=q.get('word'))
+        ok('ERR' in r and 'full' in r['ERR'], 'with a full system disk no job starts: ' + str(r.get('ERR'))[:110])
+    finally:
+        sh('umount %s; rm -rf /run/mdmtest-keep' % ST, False)
+    intact('at the end')
+
+
 def main(names):
     todo = names or [k[2:] for k in globals() if k.startswith('t_')]
     subprocess.run('rm -rf %s; mkdir -p %s' % (ST, ST), shell=True)
