@@ -101,34 +101,36 @@ class House(unittest.TestCase):
     def test_root_runs_nothing_the_package_user_can_change(self):
         for f in ('src/ui/app.js', 'README.md', 'tools/deploy-test.sh'):
             self.assertNotIn('target/enable', open(os.path.join(R, f)).read(), f)
-        self.assertIn('sha256sum -c', open(R + '/spk/scripts/enable.sh').read())
+        self.assertIn('sha256sum -c - ', open(R + '/spk/scripts/enable.sh').read())
 
     def test_enable_refuses_changed_program_files(self):
         """Runs the copy-and-check half of enable.sh on a pretend package, with every path moved into a temporary folder."""
         import shutil, subprocess, tempfile
         t = tempfile.mkdtemp()
         try:
-            text = open(R + '/spk/scripts/enable.sh').read()
-            head = text[:text.index('[ -d /var/packages/')]
+            subprocess.check_call([R + '/tools/stage.sh', t + '/good', t + '/enable.sh', 'some-package', 'sc-some'])
+            text = open(t + '/enable.sh').read()
+            head = text[:text.index('if [ -S $SOCKET')]
+            self.assertNotRegex(head, '@(SUMS|PACKAGE)@.*\n')
             self.assertIn('sha256sum -c', head)
-            head = head.replace('"$(id -u)" = 0', '1 = 1').replace('/usr/local', t + '/usr').replace('/run/', t + '/run/') + 'echo ACCEPTED\n'
+            head = head.replace('"$(id -u)" = 0', '1 = 1').replace('/usr/local', t + '/usr').replace('/run/', t + '/run/').replace('/var/packages', t + '/packages') + 'echo ACCEPTED\n'
 
             def attempt(change):
-                shutil.rmtree(t + '/pkg', True)
-                os.makedirs(t + '/pkg/scripts')
-                for d in ('lib', 'bin'):
-                    shutil.copytree(R + '/src/' + d, t + '/pkg/target/' + d, ignore=shutil.ignore_patterns('__pycache__'))
-                shutil.copy(R + '/src/disable.sh', t + '/pkg/target/')
-                open(t + '/pkg/scripts/enable.sh', 'w').write(head)
-                subprocess.check_call('cd %s/pkg/target && find lib bin disable.sh -type f | sort | xargs sha256sum > ../scripts/payload.sha256' % t, shell=True)
-                change(t + '/pkg/target')
-                p = subprocess.run(['sh', t + '/pkg/scripts/enable.sh'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                target = t + '/packages/some-package/target'
+                shutil.rmtree(target, True)
+                shutil.copytree(t + '/good', target)
+                open(t + '/head.sh', 'w').write(head)
+                change(target)
+                p = subprocess.run(['sh', t + '/head.sh'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 return p.stdout.decode()
 
             def link(d):
                 os.remove(d + '/lib/mdm/ops.py')
                 os.symlink('/etc/hostname', d + '/lib/mdm/ops.py')
             self.assertIn('ACCEPTED', attempt(lambda d: None))
+            self.assertEqual(open(t + '/good/lib/mdm/PACKAGE').read(), 'some-package sc-some\n')
+            for f in ('index.html', 'window.js', 'app.js'):
+                self.assertNotRegex(open(t + '/good/ui/' + f).read(), '@(VERSION|PACKAGE|ENABLE)@')
             for name, change in (('changed', lambda d: open(d + '/lib/mdm/ops.py', 'a').write('#')), ('added', lambda d: open(d + '/lib/mdm/json.py', 'w').write('')),
                                  ('removed', lambda d: os.remove(d + '/lib/mdm/ops.py')), ('linked', link)):
                 out = attempt(change)

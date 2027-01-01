@@ -1,5 +1,10 @@
 # Changes
 
+## 0.10.1 (preview)
+
+- The same source can now be packaged under another name (`tools/stage.sh`), for SynoCommunity.
+- The enable step can safely run at every start of the NAS.
+
 ## 0.10.0 (preview)
 
 - **Network drives (iSCSI).** Borrow a drive from another NAS: as a stand-in for a dead drive, or as a folder when a volume is full. Two new wizards. Connects again after outages and restarts.

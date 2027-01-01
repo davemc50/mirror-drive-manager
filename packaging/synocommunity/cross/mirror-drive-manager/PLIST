@@ -1,0 +1,5 @@
+rsc:bin/
+rsc:lib/
+rsc:ui/
+rsc:disable.sh
+rsc:LICENSE

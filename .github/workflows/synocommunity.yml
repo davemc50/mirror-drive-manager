@@ -1,0 +1,36 @@
+name: synocommunity
+# Builds the SynoCommunity package in their own container, from this commit's source.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: ghcr.io/synocommunity/spksrc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ours
+      - run: git clone -q --depth 1 https://github.com/SynoCommunity/spksrc.git spksrc
+      - name: Put the recipe and the source in place
+        shell: bash
+        run: |
+          cp -R ours/packaging/synocommunity/cross ours/packaging/synocommunity/spk spksrc/
+          V=$(cat ours/VERSION); F=mirror-drive-manager-$V.tar.gz; mkdir -p spksrc/distrib
+          tar -C ours --exclude=.git --transform "s,^\.,mirror-drive-manager-$V," -czf spksrc/distrib/$F .
+          cd spksrc/distrib
+          for h in SHA1 SHA256 MD5; do echo "$F $h $(${h,,}sum $F | cut -d' ' -f1)"; done > ../cross/mirror-drive-manager/digests
+      - name: Build
+        shell: bash
+        run: |
+          cd spksrc && make setup && make -C spk/mirror-drive-manager all-supported
+          ls -l packages
+          mkdir x && tar xf packages/*.spk -C x && cat x/INFO && mkdir x/p && tar xf x/package.tgz -C x/p
+          cd x/p && sed -n '/^SUMS=/,/^S$/p' ../scripts/scheduled_task_bootup | sed '1d;$d' | sha256sum -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synocommunity-spk
+          path: spksrc/packages/*.spk

@@ -4,7 +4,18 @@ from . import __version__, inventory as inv, media, netdrive, ops, wizards
 from .util import SOCK, STATE, Fail, append, human, lab, load, now, out, reads, run, save, set_job, spath, tail, write_sys
 
 JOBS, LOCK = {}, threading.RLock()
-USER = os.environ.get('MDM_USER', 'MirrorDriveManager')
+
+
+def package():
+    """The package's name and its user: they differ between packagers. Written by tools/stage.sh."""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'PACKAGE')) as f:
+            return f.read().split()
+    except OSError:
+        return ['MirrorDriveManager', 'MirrorDriveManager']
+
+
+PACKAGE, USER = package()
 
 
 class Stop(Exception):
@@ -228,7 +239,7 @@ HOME = '/usr/local/lib/mirror-drive-manager'
 
 def orphaned(since):
     """The package was removed in Package Center: it can't clean up as root, so the service does that itself. Drives stay untouched."""
-    if not os.path.realpath(__file__).startswith(HOME + '/') or os.path.exists(HOME + '/standalone') or os.path.exists('/var/packages/MirrorDriveManager') or running():
+    if not os.path.realpath(__file__).startswith(HOME + '/') or os.path.exists(HOME + '/standalone') or os.path.exists('/var/packages/' + PACKAGE) or running():
         return 0
     since = since or time.time()
     if time.time() - since > 180:

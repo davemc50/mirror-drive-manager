@@ -32,9 +32,9 @@ def main():
         g.wait_for_timeout(4000)
         del errs[:]                                              # DSM's own start-up noise
         g.evaluate("SYNO.SDS.AppLaunch('MirrorDriveManager.Instance')")
-        g.wait_for_selector('iframe[src*=MirrorDriveManager]')
-        f, el = g.frame_locator('iframe[src*=MirrorDriveManager]'), g.locator('iframe[src*=MirrorDriveManager]')
-        js = lambda code: next(x for x in g.frames if 'MirrorDriveManager' in x.url).evaluate(code)
+        g.wait_for_selector('iframe[title="Mirror Drive Manager"]')
+        f, el = g.frame_locator('iframe[title="Mirror Drive Manager"]'), g.locator('iframe[title="Mirror Drive Manager"]')
+        js = lambda code: next(x for x in g.frames if '/index.html?v=' in x.url).evaluate(code)
         see = lambda t, s=20: f.get_by_text(t).first.wait_for(timeout=s * 1000)
 
         def shot(n):
