@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")/.."; V=$(cat VERSION); B=${BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}; W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 python3 -m py_compile src/lib/mdm/*.py
 mkdir -p dist $W/p $W/s; cp -R src/lib src/bin src/ui src/enable.sh src/disable.sh $W/p/; find $W/p -name __pycache__ -prune -exec rm -rf {} +; rm -f $W/p/ui/images/*.svg
-echo "$V" > $W/p/lib/mdm/VERSION; echo "$V" > $W/p/ui/VERSION; cp LICENSE $W/p/
+echo "$V-$B" > $W/p/lib/mdm/VERSION; echo "$V-$B" > $W/p/ui/VERSION; cp LICENSE $W/p/
 sed -i "s/@VERSION@/$V-$B/g" $W/p/ui/index.html $W/p/ui/window.js
 chmod -R u=rwX,go=rX $W/p; chmod 755 $W/p/bin/* $W/p/ui/api.cgi $W/p/*.sh
 T="--owner=0 --group=0 --numeric-owner --sort=name --mtime=@$(git log -1 --format=%ct 2>/dev/null || echo 0)"
