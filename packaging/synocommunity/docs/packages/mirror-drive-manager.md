@@ -39,7 +39,7 @@ DSM does not let a package read or change drives, so a service does that work as
 
 - The boot-up task checks every program file against checksums inside the task's own script, copies them to `/usr/local/lib/mirror-drive-manager`, where only root can write, and starts the service. If a file was changed, it stops and changes nothing.
 - The desktop window runs as the package user. It passes requests on only for a signed-in administrator.
-- The service removes itself a few minutes after the package is uninstalled. Notes and drive history stay in `/usr/local/etc/mirror-drive-manager`.
+- The service removes itself a few minutes after the package is uninstalled. Notes and drive history stay in `/usr/local/etc/mirror-drive-manager`, also if you choose to erase the data files. Delete that folder as root if you want them gone.
 
 ## Command Line
 
