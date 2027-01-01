@@ -4,6 +4,7 @@
 
 - **Network drives (iSCSI).** Borrow a drive from another NAS: as a stand-in for a dead drive, or as a folder when a volume is full. Two new wizards. Connects again after outages and restarts.
 - **Sandbox.** The whole app on a simulated NAS, without a Synology. New tests break every step of every action.
+- Safer: the enable step now lives in a folder only root can write to, and checks every program file before it installs it. **The line in Task Scheduler has changed**: copy the new one from the app.
 - Fixed: two drives that report the same serial number could be mixed up. They are now told apart, and never wiped.
 - Fixed: one unreadable volume kept all menus from opening.
 - Fixed: a job could start when the system disk was full and nothing could be logged.

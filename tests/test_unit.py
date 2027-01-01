@@ -98,6 +98,46 @@ class House(unittest.TestCase):
             for w in deny:
                 self.assertIsNone(re.search(r'\b%s' % re.escape(w) + (r'\b' if len(w) < 6 else ''), t), '%s: %s' % (f, w))
 
+    def test_root_runs_nothing_the_package_user_can_change(self):
+        for f in ('src/ui/app.js', 'README.md', 'tools/deploy-test.sh'):
+            self.assertNotIn('target/enable', open(os.path.join(R, f)).read(), f)
+        self.assertIn('sha256sum -c', open(R + '/spk/scripts/enable.sh').read())
+
+    def test_enable_refuses_changed_program_files(self):
+        """Runs the copy-and-check half of enable.sh on a pretend package, with every path moved into a temporary folder."""
+        import shutil, subprocess, tempfile
+        t = tempfile.mkdtemp()
+        try:
+            text = open(R + '/spk/scripts/enable.sh').read()
+            head = text[:text.index('[ -d /var/packages/')]
+            self.assertIn('sha256sum -c', head)
+            head = head.replace('"$(id -u)" = 0', '1 = 1').replace('/usr/local', t + '/usr').replace('/run/', t + '/run/') + 'echo ACCEPTED\n'
+
+            def attempt(change):
+                shutil.rmtree(t + '/pkg', True)
+                os.makedirs(t + '/pkg/scripts')
+                for d in ('lib', 'bin'):
+                    shutil.copytree(R + '/src/' + d, t + '/pkg/target/' + d, ignore=shutil.ignore_patterns('__pycache__'))
+                shutil.copy(R + '/src/disable.sh', t + '/pkg/target/')
+                open(t + '/pkg/scripts/enable.sh', 'w').write(head)
+                subprocess.check_call('cd %s/pkg/target && find lib bin disable.sh -type f | sort | xargs sha256sum > ../scripts/payload.sha256' % t, shell=True)
+                change(t + '/pkg/target')
+                p = subprocess.run(['sh', t + '/pkg/scripts/enable.sh'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                return p.stdout.decode()
+
+            def link(d):
+                os.remove(d + '/lib/mdm/ops.py')
+                os.symlink('/etc/hostname', d + '/lib/mdm/ops.py')
+            self.assertIn('ACCEPTED', attempt(lambda d: None))
+            for name, change in (('changed', lambda d: open(d + '/lib/mdm/ops.py', 'a').write('#')), ('added', lambda d: open(d + '/lib/mdm/json.py', 'w').write('')),
+                                 ('removed', lambda d: os.remove(d + '/lib/mdm/ops.py')), ('linked', link)):
+                out = attempt(change)
+                self.assertIn('STOP', out, name)
+                self.assertNotIn('ACCEPTED', out, name)
+                self.assertFalse(os.path.exists(t + '/usr/lib/mirror-drive-manager.new'), name)
+        finally:
+            shutil.rmtree(t, True)
+
     def test_page_builds_no_html_from_text(self):
         js = open(R + '/src/ui/app.js').read()
         for bad in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write', 'eval('):
