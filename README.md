@@ -63,6 +63,8 @@ Any Synology can lend disk space to another one (in its SAN Manager: create a LU
 - ***A drive died and there is no spare***: the network drive takes the missing place in your array, so a second failure no longer means losing everything.
 - ***Volume full***: the network drive becomes a folder in a shared folder.
 
+![A network drive stands in for the missing one](docs/img/network.png)
+
 What to expect:
 
 - **It is slower.** Writing goes at network speed. It is meant for days, not years.
